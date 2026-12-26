@@ -1,5 +1,7 @@
 export type AppTab = 'scanner' | 'cart' | 'catalog' | 'receipts' | 'admin';
 
+export type ScanMode = 'express' | 'verify';
+
 export type UserRole = 'admin' | 'staff' | 'customer';
 
 export type ProductCategory =
@@ -50,12 +52,14 @@ export interface DiscountCode {
 
 export interface Receipt {
   id: string;
+  requestId?: string;
   ownerId?: string;
   ownerEmail?: string;
   ownerPhone?: string;
   trackingCode: string;
   terminalId: string;
   createdAt: string; // ISO display string
+  itemCount?: number;
   items: CartItem[];
   subtotal: number;
   discountCode?: string;
@@ -123,4 +127,37 @@ export interface ItemVerifyResult {
   reason: string;
   fraudRisk: 'low' | 'medium' | 'high';
   boundingBox?: [number, number, number, number];
+}
+
+export type BasketStylePreset =
+  | 'wicker-morning'
+  | 'marble-botanical'
+  | 'emerald-gift'
+  | 'artisan-wood';
+
+export interface ManagerBasketItem {
+  barcode: string;
+  name: string;
+  brand: string;
+  category: ProductCategory;
+  unit: string;
+  price: number;
+  quantity: number;
+}
+
+export interface ManagerBasketShowcase {
+  id: string;
+  title: string;
+  subtitle?: string;
+  stylePreset: BasketStylePreset;
+  heroImageUrl: string;
+  items: ManagerBasketItem[];
+  totalPrice: number;
+  createdByEmail?: string;
+  createdAt: string;
+}
+
+export interface AiStoreVisualsPayload {
+  productImages: Record<string, string>;
+  baskets: ManagerBasketShowcase[];
 }

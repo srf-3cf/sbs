@@ -126,13 +126,14 @@ service cloud.firestore {
           'status', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'id', 'ownerId', 'ownerEmail', 'ownerPhone', 'trackingCode', 'terminalId',
+          'id', 'requestId', 'ownerId', 'ownerEmail', 'ownerPhone', 'trackingCode', 'terminalId',
           'storeName', 'itemCount', 'subtotal', 'discountCode',
           'discountAmount', 'vatEnabled', 'vatAmount', 'total',
           'paymentMethod', 'paymentLabel', 'cardMasked', 'bankName',
           'customerNote', 'status', 'createdAt', 'updatedAt'
         ])
         && data.id is string && data.id == receiptId && isValidId(data.id)
+        && (!('requestId' in data) || (data.requestId is string && data.requestId.size() >= 8 && data.requestId.size() <= 128))
         && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
         && (!('ownerEmail' in data) || (data.ownerEmail is string && data.ownerEmail.size() <= 120))
         && (!('ownerPhone' in data) || (data.ownerPhone is string && data.ownerPhone.size() <= 24))
@@ -294,13 +295,8 @@ service cloud.firestore {
         resource.data.ownerId == request.auth.uid || isAdmin()
       );
 
-      allow create: if isVerifiedUser()
-        && isValidId(receiptId)
-        && isValidReceipt(incoming(), receiptId)
-        && incoming().ownerId == request.auth.uid
-        && incoming().status == 'paid'
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+      // Receipts must be created exclusively on the server via firebase-admin transaction
+      allow create: if false;
 
       allow update: if isVerified()
         && isValidId(receiptId)
@@ -323,11 +319,8 @@ service cloud.firestore {
           || isAdmin()
         );
 
-        allow create: if isVerifiedUser()
-          && isValidId(receiptId)
-          && isValidBarcode(itemId)
-          && isValidReceiptItem(incoming(), itemId)
-          && getAfter(/databases/$(database)/documents/receipts/$(receiptId)).data.ownerId == request.auth.uid;
+        // Receipt items must be created exclusively on the server alongside the receipt
+        allow create: if false;
 
         allow update, delete: if false;
       }
@@ -354,6 +347,8 @@ service cloud.firestore {
 
     // ------------------------------------------------------------------
     // Isolated User Private Info & Wallet (/users/{userId}/private/info)
+    // Client can read, create with initial walletBalance == 0, and update profile metadata;
+    // walletBalance mutations are strictly server-only via firebase-admin.
     // ------------------------------------------------------------------
     match /users/{userId}/private/{docId} {
       allow get: if isSignedIn() && isValidId(userId) && docId == 'info' && (userId == request.auth.uid || isAdmin());
@@ -363,15 +358,16 @@ service cloud.firestore {
         && docId == 'info'
         && userId == request.auth.uid
         && isValidUserPrivateInfo(incoming(), userId)
-        && incoming().walletBalance <= 2000000;
+        && incoming().walletBalance == 0;
       allow update: if isVerifiedUser()
         && isValidId(userId)
         && docId == 'info'
         && isValidUserPrivateInfo(incoming(), userId)
         && incoming().userId == existing().userId
+        && incoming().walletBalance == existing().walletBalance
         && (
-          (userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['walletBalance', 'displayName', 'updatedAt']))
-          || isAdmin()
+          (userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
+          || (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'phoneNumber', 'updatedAt']))
         );
       allow delete: if false;
     }

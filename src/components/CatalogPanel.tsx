@@ -5,6 +5,8 @@ import {
   ScanBarcode,
   X,
   Trash2,
+  Sparkles,
+  Loader2,
 } from 'lucide-react';
 import type { Product, ProductCategory } from '../types/store';
 import { CATEGORIES } from '../data/products';
@@ -15,7 +17,7 @@ import CategoryThumb from './CategoryThumb';
 interface CatalogPanelProps {
   products: Product[];
   onAddToCart: (barcode: string) => void;
-  onAddProduct: (product: Product) => void;
+  onAddProduct: (product: Product, autoAiImage?: boolean) => void | Promise<void>;
   onDeleteCustomProduct: (barcode: string) => void;
   canManage?: boolean;
 }
@@ -39,6 +41,8 @@ export default function CatalogPanel({
   const [newPrice, setNewPrice] = useState('');
   const [newBarcode, setNewBarcode] = useState('');
   const [newCategory, setNewCategory] = useState<ProductCategory>('خواربار');
+  const [autoAiImage, setAutoAiImage] = useState(true);
+  const [isSaving, setIsSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
   const filtered = useMemo(() => {
@@ -60,7 +64,7 @@ export default function CatalogPanel({
     setNewBarcode(body + String(check));
   };
 
-  const handleCreateProduct = (e: FormEvent) => {
+  const handleCreateProduct = async (e: FormEvent) => {
     e.preventDefault();
     setFormError(null);
     const trimmedName = newName.trim();
@@ -84,22 +88,29 @@ export default function CatalogPanel({
       return;
     }
 
-    onAddProduct({
-      barcode: cleanedBarcode,
-      name: trimmedName,
-      brand: newBrand.trim() || 'متفرقه',
-      unit: newUnit.trim() || '۱ عدد',
-      category: newCategory,
-      price: numericPrice,
-      isCustom: true,
-    });
-
-    setNewName('');
-    setNewBrand('');
-    setNewUnit('۱ عدد');
-    setNewPrice('');
-    setNewBarcode('');
-    setShowAddForm(false);
+    setIsSaving(true);
+    try {
+      await onAddProduct(
+        {
+          barcode: cleanedBarcode,
+          name: trimmedName,
+          brand: newBrand.trim() || 'متفرقه',
+          unit: newUnit.trim() || '۱ عدد',
+          category: newCategory,
+          price: numericPrice,
+          isCustom: true,
+        },
+        autoAiImage
+      );
+      setNewName('');
+      setNewBrand('');
+      setNewUnit('۱ عدد');
+      setNewPrice('');
+      setNewBarcode('');
+      setShowAddForm(false);
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   return (
@@ -406,6 +417,22 @@ export default function CatalogPanel({
                 </div>
               </div>
 
+              <div className="flex items-center justify-between gap-3 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] px-3 py-2.5 text-xs text-[#2E3C36]">
+                <span className="flex items-center gap-1.5 font-medium">
+                  <Sparkles className="w-3.5 h-3.5 text-[#0B5D47] shrink-0" />
+                  تولید خودکار عکس محصول متناسب با نام کالا توسط AI
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={autoAiImage}
+                  onClick={() => setAutoAiImage((v) => !v)}
+                  className={`relative w-10 h-6 rounded-full transition-colors cursor-pointer shrink-0 ${autoAiImage ? 'bg-[#0B5D47]' : 'bg-[#D6CEC0]'}`}
+                >
+                  <span className={`absolute top-1 w-4 h-4 rounded-full bg-white transition-all ${autoAiImage ? 'left-1' : 'left-5'}`} />
+                </button>
+              </div>
+
               {formError && (
                 <p className="text-xs text-[#B91C1C] bg-red-50 border border-red-200 rounded-xl px-3 py-2">
                   {formError}
@@ -415,12 +442,15 @@ export default function CatalogPanel({
               <div className="flex gap-2.5 pt-2">
                 <button
                   type="submit"
-                  className="btn-store-primary flex-1 min-h-[44px] rounded-xl text-sm font-bold cursor-pointer"
+                  disabled={isSaving}
+                  className="btn-store-primary flex-1 min-h-[44px] rounded-xl text-sm font-bold flex items-center justify-center gap-1.5 disabled:opacity-60 cursor-pointer"
                 >
-                  ثبت کالا
+                  {isSaving && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>{isSaving ? 'در حال ثبت و ساخت تصویر...' : 'ثبت کالا'}</span>
                 </button>
                 <button
                   type="button"
+                  disabled={isSaving}
                   onClick={() => setShowAddForm(false)}
                   className="min-h-[44px] px-4 rounded-xl border border-[#E6DFD3] text-sm font-medium text-[#2E3C36] cursor-pointer"
                 >

@@ -23,7 +23,6 @@ interface CartPanelProps {
   onLookupPromo?: (code: string) => Promise<DiscountCode | null>;
   vatEnabled: boolean;
   vatPercent?: number;
-  onToggleVat: () => void;
   onProceedToCheckout: () => void;
   onGoToScanner?: () => void;
   isStandalone?: boolean;
@@ -39,7 +38,6 @@ export default function CartPanel({
   onLookupPromo,
   vatEnabled,
   vatPercent = 10,
-  onToggleVat,
   onProceedToCheckout,
   onGoToScanner,
   isStandalone = false,
@@ -279,31 +277,12 @@ export default function CartPanel({
               </div>
             )}
 
-            {/* VAT Toggle */}
-            <div className="flex items-center justify-between gap-2 text-xs text-[#2E3C36] select-none">
-              <button
-                type="button"
-                onClick={onToggleVat}
-                className="cursor-pointer text-right"
-              >
-                محاسبه مالیات بر ارزش افزوده ({formatNumberFa(vatPercent)}٪)
-              </button>
-              <button
-                type="button"
-                role="switch"
-                aria-label="محاسبه مالیات بر ارزش افزوده"
-                aria-checked={vatEnabled}
-                onClick={onToggleVat}
-                className={`relative w-10 h-6 rounded-full transition-colors cursor-pointer shrink-0 ${
-                  vatEnabled ? 'bg-[#0B5D47]' : 'bg-[#CFC8BA]'
-                }`}
-              >
-                <span
-                  className={`absolute top-1 w-4 h-4 rounded-full bg-white shadow-xs transition-all ${
-                    vatEnabled ? 'left-1' : 'left-5'
-                  }`}
-                />
-              </button>
+            {/* Authoritative Store VAT Policy */}
+            <div className="flex items-center justify-between gap-2 text-xs text-[#5B645E]">
+              <span>مالیات بر ارزش افزوده (نرخ فروشگاه)</span>
+              <span className="font-semibold text-[#14211C] tabular-nums">
+                {vatEnabled ? `${formatNumberFa(vatPercent)}٪` : 'معاف'}
+              </span>
             </div>
           </>
         )}

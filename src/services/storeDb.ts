@@ -13,7 +13,23 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  activateFirestoreRestBridge,
+  auth,
+  db,
+  ensureFirestoreTransportReady,
+  handleFirestoreError,
+  isTransientFirestoreTransportError,
+  OperationType,
+  shouldUseFirestoreRestBridge,
+} from '../lib/firebase';
+import {
+  REST_SERVER_TIMESTAMP,
+  restCommitWrites,
+  restGetDoc,
+  restRunQuery,
+  type RestWriteInput,
+} from './firestoreRest';
 import { DEFAULT_PRODUCTS, PROMO_CODES, STORE_NAME, TERMINAL_ID } from '../data/products';
 import type {
   AuditLog,
@@ -45,6 +61,31 @@ function timestampToIso(ts: unknown): string {
   if (ts instanceof Timestamp) return ts.toDate().toISOString();
   if (typeof ts === 'string') return ts;
   return new Date().toISOString();
+}
+
+async function runWithFirestoreFallback<T>(
+  operationType: OperationType,
+  path: string,
+  sdkOp: () => Promise<T>,
+  restOp: () => Promise<T>
+): Promise<T> {
+  try {
+    await ensureFirestoreTransportReady();
+    if (shouldUseFirestoreRestBridge()) {
+      return await restOp();
+    }
+    return await sdkOp();
+  } catch (error) {
+    if (isTransientFirestoreTransportError(error)) {
+      activateFirestoreRestBridge();
+      try {
+        return await restOp();
+      } catch (restError) {
+        handleFirestoreError(restError, operationType, path);
+      }
+    }
+    handleFirestoreError(error, operationType, path);
+  }
 }
 
 export function validateProductInput(input: {
@@ -99,19 +140,35 @@ async function appendAuditLog(
   if (!user || !user.emailVerified) return;
   const logId = `log_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
   const path = `auditLogs/${logId}`;
-  try {
-    await setDoc(doc(db, 'auditLogs', logId), {
-      actorId: user.uid,
-      actorEmail: (user.email ?? 'unknown@local').slice(0, 120),
-      action,
-      targetType,
-      targetId: targetId.slice(0, 128),
-      summary: summary.slice(0, 240),
-      createdAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
+  const baseFields = {
+    actorId: user.uid,
+    actorEmail: (user.email ?? 'unknown@local').slice(0, 120),
+    action,
+    targetType,
+    targetId: targetId.slice(0, 128),
+    summary: summary.slice(0, 240),
+  };
+
+  await runWithFirestoreFallback(
+    OperationType.CREATE,
+    path,
+    () =>
+      setDoc(doc(db, 'auditLogs', logId), {
+        ...baseFields,
+        createdAt: serverTimestamp(),
+      }),
+    () =>
+      restCommitWrites([
+        {
+          type: 'set',
+          path,
+          data: {
+            ...baseFields,
+            createdAt: REST_SERVER_TIMESTAMP,
+          },
+        },
+      ])
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -119,28 +176,49 @@ async function appendAuditLog(
 // ---------------------------------------------------------------------------
 export async function fetchActiveProducts(): Promise<Product[]> {
   const path = 'products';
-  try {
-    const q = query(
-      collection(db, path),
-      where('isActive', '==', true),
-      limit(200)
-    );
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => d.data() as Product);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return runWithFirestoreFallback(
+    OperationType.LIST,
+    path,
+    async () => {
+      const q = query(
+        collection(db, path),
+        where('isActive', '==', true),
+        limit(200)
+      );
+      const snap = await getDocs(q);
+      return snap.docs.map((d) => d.data() as Product);
+    },
+    async () => {
+      const docs = await restRunQuery({
+        collectionId: 'products',
+        whereField: 'isActive',
+        whereOp: 'EQUAL',
+        whereValue: true,
+        limitCount: 200,
+      });
+      return docs.map((d) => d.data as unknown as Product);
+    }
+  );
 }
 
 export async function fetchAllProductsForStaff(): Promise<Product[]> {
   const path = 'products';
-  try {
-    const q = query(collection(db, path), limit(300));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => d.data() as Product);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return runWithFirestoreFallback(
+    OperationType.LIST,
+    path,
+    async () => {
+      const q = query(collection(db, path), limit(300));
+      const snap = await getDocs(q);
+      return snap.docs.map((d) => d.data() as Product);
+    },
+    async () => {
+      const docs = await restRunQuery({
+        collectionId: 'products',
+        limitCount: 300,
+      });
+      return docs.map((d) => d.data as unknown as Product);
+    }
+  );
 }
 
 export async function saveProductToCloud(
@@ -167,58 +245,93 @@ export async function saveProductToCloud(
 
   const bc = product.barcode.trim();
   const path = `products/${bc}`;
-  try {
-    const ref = doc(db, 'products', bc);
-    const cleanSku = product.sku?.trim() ?? '';
-    const cleanDesc = product.description?.trim() ?? '';
+  const cleanSku = product.sku?.trim() ?? '';
+  const cleanDesc = product.description?.trim() ?? '';
+  const commonFields = {
+    name: product.name.trim().slice(0, 120),
+    brand: product.brand.trim().slice(0, 80),
+    category: product.category,
+    unit: product.unit.trim().slice(0, 40),
+    price: Math.round(product.price),
+    stock: Math.round(product.stock),
+    sku: cleanSku.slice(0, 40),
+    description: cleanDesc.slice(0, 400),
+    isActive: Boolean(product.isActive),
+    updatedBy: user.uid,
+  };
 
-    if (isEdit) {
-      await updateDoc(ref, {
-        name: product.name.trim().slice(0, 120),
-        brand: product.brand.trim().slice(0, 80),
-        category: product.category,
-        unit: product.unit.trim().slice(0, 40),
-        price: Math.round(product.price),
-        stock: Math.round(product.stock),
-        sku: cleanSku.slice(0, 40),
-        description: cleanDesc.slice(0, 400),
-        isActive: Boolean(product.isActive),
-        updatedBy: user.uid,
-        updatedAt: serverTimestamp(),
-      });
-      await appendAuditLog('product_update', 'product', bc, `ویرایش کالا: ${product.name.trim()} (${product.price} تومان)`);
-    } else {
-      await setDoc(ref, {
-        barcode: bc,
-        name: product.name.trim().slice(0, 120),
-        brand: product.brand.trim().slice(0, 80),
-        category: product.category,
-        unit: product.unit.trim().slice(0, 40),
-        price: Math.round(product.price),
-        stock: Math.round(product.stock),
-        sku: cleanSku.slice(0, 40),
-        description: cleanDesc.slice(0, 400),
-        isActive: Boolean(product.isActive),
-        createdBy: user.uid,
-        updatedBy: user.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      await appendAuditLog('product_create', 'product', bc, `تعریف کالای جدید: ${product.name.trim()} (${product.price} تومان)`);
-    }
-  } catch (error) {
-    handleFirestoreError(error, isEdit ? OperationType.UPDATE : OperationType.CREATE, path);
+  if (isEdit) {
+    await runWithFirestoreFallback(
+      OperationType.UPDATE,
+      path,
+      () =>
+        updateDoc(doc(db, 'products', bc), {
+          ...commonFields,
+          updatedAt: serverTimestamp(),
+        }),
+      () =>
+        restCommitWrites([
+          {
+            type: 'update',
+            path,
+            data: {
+              ...commonFields,
+              updatedAt: REST_SERVER_TIMESTAMP,
+            },
+          },
+        ])
+    );
+    await appendAuditLog(
+      'product_update',
+      'product',
+      bc,
+      `ویرایش کالا: ${product.name.trim()} (${product.price} تومان)`
+    );
+  } else {
+    await runWithFirestoreFallback(
+      OperationType.CREATE,
+      path,
+      () =>
+        setDoc(doc(db, 'products', bc), {
+          barcode: bc,
+          ...commonFields,
+          createdBy: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      () =>
+        restCommitWrites([
+          {
+            type: 'set',
+            path,
+            data: {
+              barcode: bc,
+              ...commonFields,
+              createdBy: user.uid,
+              createdAt: REST_SERVER_TIMESTAMP,
+              updatedAt: REST_SERVER_TIMESTAMP,
+            },
+          },
+        ])
+    );
+    await appendAuditLog(
+      'product_create',
+      'product',
+      bc,
+      `تعریف کالای جدید: ${product.name.trim()} (${product.price} تومان)`
+    );
   }
 }
 
 export async function deleteProductFromCloud(barcode: string, productName: string): Promise<void> {
   const path = `products/${barcode}`;
-  try {
-    await deleteDoc(doc(db, 'products', barcode));
-    await appendAuditLog('product_delete', 'product', barcode, `حذف کالا: ${productName}`);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
+  await runWithFirestoreFallback(
+    OperationType.DELETE,
+    path,
+    () => deleteDoc(doc(db, 'products', barcode)),
+    () => restCommitWrites([{ type: 'delete', path }])
+  );
+  await appendAuditLog('product_delete', 'product', barcode, `حذف کالا: ${productName}`);
 }
 
 export async function seedInitialCatalogToCloud(): Promise<number> {
@@ -226,70 +339,137 @@ export async function seedInitialCatalogToCloud(): Promise<number> {
   if (!user || !user.emailVerified) {
     throw new Error('ابتدا با حساب مدیر وارد شوید.');
   }
-  const batch = writeBatch(db);
-  // Keep initial batch compact (all 18 default products + 3 promos + store settings)
-  DEFAULT_PRODUCTS.forEach((p) => {
-    batch.set(
-      doc(db, 'products', p.barcode),
-      {
-        barcode: p.barcode,
-        name: p.name,
-        brand: p.brand,
-        category: p.category,
-        unit: p.unit,
-        price: p.price,
-        stock: 50,
-        sku: `SKU-${p.barcode.slice(-5)}`,
-        description: '',
-        isActive: true,
-        createdBy: user.uid,
-        updatedBy: user.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      },
-      { merge: false }
-    );
-  });
 
-  PROMO_CODES.forEach((promo) => {
-    batch.set(
-      doc(db, 'promoCodes', promo.code),
-      {
-        code: promo.code,
-        type: promo.type,
-        value: promo.value,
-        label: promo.label,
-        minTotal: promo.minTotal,
-        isActive: true,
-        createdBy: user.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      },
-      { merge: false }
-    );
-  });
+  await runWithFirestoreFallback(
+    OperationType.WRITE,
+    'products',
+    async () => {
+      const batch = writeBatch(db);
+      DEFAULT_PRODUCTS.forEach((p) => {
+        batch.set(
+          doc(db, 'products', p.barcode),
+          {
+            barcode: p.barcode,
+            name: p.name,
+            brand: p.brand,
+            category: p.category,
+            unit: p.unit,
+            price: p.price,
+            stock: 50,
+            sku: `SKU-${p.barcode.slice(-5)}`,
+            description: '',
+            isActive: true,
+            createdBy: user.uid,
+            updatedBy: user.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: false }
+        );
+      });
 
-  batch.set(
-    doc(db, 'storeSettings', 'general'),
-    {
-      storeName: STORE_NAME,
-      terminalId: TERMINAL_ID,
-      defaultVatEnabled: true,
-      vatPercent: 10,
-      receiptFooter: 'از خرید شما سپاسگزاریم.',
-      updatedBy: user.uid,
-      updatedAt: serverTimestamp(),
+      PROMO_CODES.forEach((promo) => {
+        batch.set(
+          doc(db, 'promoCodes', promo.code),
+          {
+            code: promo.code,
+            type: promo.type,
+            value: promo.value,
+            label: promo.label,
+            minTotal: promo.minTotal,
+            isActive: true,
+            createdBy: user.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: false }
+        );
+      });
+
+      batch.set(
+        doc(db, 'storeSettings', 'general'),
+        {
+          storeName: STORE_NAME,
+          terminalId: TERMINAL_ID,
+          defaultVatEnabled: true,
+          vatPercent: 10,
+          receiptFooter: 'از خرید شما سپاسگزاریم.',
+          updatedBy: user.uid,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: false }
+      );
+
+      await batch.commit();
     },
-    { merge: false }
+    async () => {
+      const writes: RestWriteInput[] = [];
+      DEFAULT_PRODUCTS.forEach((p) => {
+        writes.push({
+          type: 'set',
+          path: `products/${p.barcode}`,
+          data: {
+            barcode: p.barcode,
+            name: p.name,
+            brand: p.brand,
+            category: p.category,
+            unit: p.unit,
+            price: p.price,
+            stock: 50,
+            sku: `SKU-${p.barcode.slice(-5)}`,
+            description: '',
+            isActive: true,
+            createdBy: user.uid,
+            updatedBy: user.uid,
+            createdAt: REST_SERVER_TIMESTAMP,
+            updatedAt: REST_SERVER_TIMESTAMP,
+          },
+        });
+      });
+
+      PROMO_CODES.forEach((promo) => {
+        writes.push({
+          type: 'set',
+          path: `promoCodes/${promo.code}`,
+          data: {
+            code: promo.code,
+            type: promo.type,
+            value: promo.value,
+            label: promo.label,
+            minTotal: promo.minTotal,
+            isActive: true,
+            createdBy: user.uid,
+            createdAt: REST_SERVER_TIMESTAMP,
+            updatedAt: REST_SERVER_TIMESTAMP,
+          },
+        });
+      });
+
+      writes.push({
+        type: 'set',
+        path: 'storeSettings/general',
+        data: {
+          storeName: STORE_NAME,
+          terminalId: TERMINAL_ID,
+          defaultVatEnabled: true,
+          vatPercent: 10,
+          receiptFooter: 'از خرید شما سپاسگزاریم.',
+          updatedBy: user.uid,
+          updatedAt: REST_SERVER_TIMESTAMP,
+        },
+      });
+
+      await restCommitWrites(writes);
+    }
   );
 
-  try {
-    await batch.commit();
-    await appendAuditLog('seed_catalog', 'catalog', 'initial', `بارگذاری اولیه ${DEFAULT_PRODUCTS.length} کالا و ${PROMO_CODES.length} کد تخفیف`);
-    return DEFAULT_PRODUCTS.length;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, 'products');
-  }
+  await appendAuditLog(
+    'seed_catalog',
+    'catalog',
+    'initial',
+    `بارگذاری اولیه ${DEFAULT_PRODUCTS.length} کالا و ${PROMO_CODES.length} کد تخفیف`
+  );
+  return DEFAULT_PRODUCTS.length;
 }
 
 // ---------------------------------------------------------------------------
@@ -302,24 +482,48 @@ export async function lookupPromoCode(codeRaw: string): Promise<DiscountCode | n
   }
   const path = `promoCodes/${code}`;
   try {
+    await ensureFirestoreTransportReady();
+    if (shouldUseFirestoreRestBridge()) {
+      const snap = await restGetDoc(path);
+      if (!snap.exists || !snap.data) return null;
+      const data = snap.data as unknown as DiscountCode;
+      return data.isActive ? data : null;
+    }
     const snap = await getDoc(doc(db, 'promoCodes', code));
     if (!snap.exists()) return null;
     const data = snap.data() as DiscountCode;
     return data.isActive ? data : null;
-  } catch {
+  } catch (error) {
+    if (isTransientFirestoreTransportError(error)) {
+      activateFirestoreRestBridge();
+      try {
+        const snap = await restGetDoc(path);
+        if (!snap.exists || !snap.data) return null;
+        const data = snap.data as unknown as DiscountCode;
+        return data.isActive ? data : null;
+      } catch {
+        return null;
+      }
+    }
     return null;
   }
 }
 
 export async function fetchAllPromoCodes(): Promise<DiscountCode[]> {
   const path = 'promoCodes';
-  try {
-    const q = query(collection(db, path), limit(100));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => d.data() as DiscountCode);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return runWithFirestoreFallback(
+    OperationType.LIST,
+    path,
+    async () => {
+      const q = query(collection(db, path), limit(100));
+      const snap = await getDocs(q);
+      return snap.docs.map((d) => d.data() as DiscountCode);
+    },
+    async () => {
+      const docs = await restRunQuery({ collectionId: 'promoCodes', limitCount: 100 });
+      return docs.map((d) => d.data as unknown as DiscountCode);
+    }
+  );
 }
 
 export async function savePromoCodeToCloud(
@@ -347,128 +551,112 @@ export async function savePromoCodeToCloud(
   }
 
   const path = `promoCodes/${code}`;
-  try {
-    if (isEdit) {
-      await updateDoc(doc(db, 'promoCodes', code), {
-        type: promo.type,
-        value: Math.round(promo.value),
-        label: promo.label.trim().slice(0, 80),
-        minTotal: Math.max(0, Math.round(promo.minTotal)),
-        isActive: Boolean(promo.isActive),
-        updatedAt: serverTimestamp(),
-      });
-      await appendAuditLog('promo_update', 'promo', code, `ویرایش کد تخفیف ${code}`);
-    } else {
-      await setDoc(doc(db, 'promoCodes', code), {
-        code,
-        type: promo.type,
-        value: Math.round(promo.value),
-        label: promo.label.trim().slice(0, 80),
-        minTotal: Math.max(0, Math.round(promo.minTotal)),
-        isActive: Boolean(promo.isActive),
-        createdBy: user.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      await appendAuditLog('promo_create', 'promo', code, `ایجاد کد تخفیف ${code}`);
-    }
-  } catch (error) {
-    handleFirestoreError(error, isEdit ? OperationType.UPDATE : OperationType.CREATE, path);
+  const mutableFields = {
+    type: promo.type,
+    value: Math.round(promo.value),
+    label: promo.label.trim().slice(0, 80),
+    minTotal: Math.max(0, Math.round(promo.minTotal)),
+    isActive: Boolean(promo.isActive),
+  };
+
+  if (isEdit) {
+    await runWithFirestoreFallback(
+      OperationType.UPDATE,
+      path,
+      () =>
+        updateDoc(doc(db, 'promoCodes', code), {
+          ...mutableFields,
+          updatedAt: serverTimestamp(),
+        }),
+      () =>
+        restCommitWrites([
+          {
+            type: 'update',
+            path,
+            data: {
+              ...mutableFields,
+              updatedAt: REST_SERVER_TIMESTAMP,
+            },
+          },
+        ])
+    );
+    await appendAuditLog('promo_update', 'promo', code, `ویرایش کد تخفیف ${code}`);
+  } else {
+    await runWithFirestoreFallback(
+      OperationType.CREATE,
+      path,
+      () =>
+        setDoc(doc(db, 'promoCodes', code), {
+          code,
+          ...mutableFields,
+          createdBy: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      () =>
+        restCommitWrites([
+          {
+            type: 'set',
+            path,
+            data: {
+              code,
+              ...mutableFields,
+              createdBy: user.uid,
+              createdAt: REST_SERVER_TIMESTAMP,
+              updatedAt: REST_SERVER_TIMESTAMP,
+            },
+          },
+        ])
+    );
+    await appendAuditLog('promo_create', 'promo', code, `ایجاد کد تخفیف ${code}`);
   }
 }
 
 export async function deletePromoCodeFromCloud(code: string): Promise<void> {
   const path = `promoCodes/${code}`;
-  try {
-    await deleteDoc(doc(db, 'promoCodes', code));
-    await appendAuditLog('promo_delete', 'promo', code, `حذف کد تخفیف ${code}`);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
+  await runWithFirestoreFallback(
+    OperationType.DELETE,
+    path,
+    () => deleteDoc(doc(db, 'promoCodes', code)),
+    () => restCommitWrites([{ type: 'delete', path }])
+  );
+  await appendAuditLog('promo_delete', 'promo', code, `حذف کد تخفیف ${code}`);
 }
 
 // ---------------------------------------------------------------------------
-// Receipts (Atomic Write Batch with Immutable Line Item Subcollection)
+// Receipts (Read-only on client; creation handled transactionally on server)
 // ---------------------------------------------------------------------------
-export async function saveReceiptToCloud(receipt: Receipt): Promise<void> {
-  const user = auth.currentUser;
-  if (!user || (!user.emailVerified && !user.phoneNumber)) return;
-  const path = `receipts/${receipt.id}`;
-  const batch = writeBatch(db);
-  const itemCount = receipt.items.reduce((sum, i) => sum + i.quantity, 0);
-
-  const payload: Record<string, unknown> = {
-    id: receipt.id,
-    ownerId: user.uid,
-    trackingCode: receipt.trackingCode,
-    terminalId: receipt.terminalId.slice(0, 32),
-    storeName: receipt.storeName.slice(0, 100),
-    itemCount,
-    subtotal: Math.round(receipt.subtotal),
-    discountAmount: Math.round(receipt.discountAmount),
-    vatEnabled: Boolean(receipt.vatEnabled),
-    vatAmount: Math.round(receipt.vatAmount),
-    total: Math.round(receipt.subtotal) - Math.round(receipt.discountAmount) + Math.round(receipt.vatAmount),
-    paymentMethod: receipt.paymentMethod,
-    paymentLabel: receipt.paymentLabel.slice(0, 64),
-    status: 'paid',
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  };
-
-  if (user.email) payload.ownerEmail = user.email.slice(0, 120);
-  if (user.phoneNumber) payload.ownerPhone = user.phoneNumber.slice(0, 24);
-  if (receipt.discountCode) payload.discountCode = receipt.discountCode.slice(0, 32);
-  if (receipt.cardMasked) payload.cardMasked = receipt.cardMasked.slice(0, 32);
-  if (receipt.bankName) payload.bankName = receipt.bankName.slice(0, 64);
-  if (receipt.customerNote) payload.customerNote = receipt.customerNote.slice(0, 200);
-
-  batch.set(doc(db, 'receipts', receipt.id), payload);
-
-  receipt.items.forEach((item) => {
-    const cleanBc = item.product.barcode.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
-    if (!cleanBc) return;
-    const price = Math.round(item.product.price);
-    const qty = Math.round(item.quantity);
-    batch.set(doc(db, 'receipts', receipt.id, 'items', cleanBc), {
-      barcode: cleanBc,
-      name: item.product.name.slice(0, 120),
-      brand: item.product.brand.slice(0, 80),
-      unit: item.product.unit.slice(0, 40),
-      price,
-      quantity: qty,
-      lineTotal: price * qty,
-    });
-  });
-
-  try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
-}
 
 export async function fetchReceiptItems(receiptId: string): Promise<CartItem[]> {
   const path = `receipts/${receiptId}/items`;
-  try {
-    const snap = await getDocs(query(collection(db, path), limit(100)));
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        quantity: Number(data.quantity) || 1,
-        product: {
-          barcode: String(data.barcode),
-          name: String(data.name),
-          brand: String(data.brand),
-          unit: String(data.unit),
-          price: Number(data.price) || 0,
-          category: 'سایر',
-        },
-      };
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  const mapRow = (data: Record<string, unknown>): CartItem => ({
+    quantity: Number(data.quantity) || 1,
+    product: {
+      barcode: String(data.barcode),
+      name: String(data.name),
+      brand: String(data.brand),
+      unit: String(data.unit),
+      price: Number(data.price) || 0,
+      category: 'سایر',
+    },
+  });
+
+  return runWithFirestoreFallback(
+    OperationType.LIST,
+    path,
+    async () => {
+      const snap = await getDocs(query(collection(db, path), limit(100)));
+      return snap.docs.map((d) => mapRow(d.data()));
+    },
+    async () => {
+      const docs = await restRunQuery({
+        parentPath: `receipts/${receiptId}`,
+        collectionId: 'items',
+        limitCount: 100,
+      });
+      return docs.map((d) => mapRow(d.data));
+    }
+  );
 }
 
 function mapReceiptDoc(data: Record<string, unknown>): Receipt {
@@ -481,6 +669,7 @@ function mapReceiptDoc(data: Record<string, unknown>): Receipt {
     terminalId: String(data.terminalId),
     storeName: String(data.storeName),
     createdAt: timestampToIso(data.createdAt),
+    itemCount: typeof data.itemCount === 'number' ? data.itemCount : undefined,
     items: [],
     subtotal: Number(data.subtotal) || 0,
     discountCode: data.discountCode ? String(data.discountCode) : undefined,
@@ -500,57 +689,93 @@ function mapReceiptDoc(data: Record<string, unknown>): Receipt {
 
 export async function fetchReceiptsForUser(uid: string): Promise<Receipt[]> {
   const path = 'receipts';
-  try {
-    const q = query(
-      collection(db, path),
-      where('ownerId', '==', uid),
-      limit(50)
-    );
-    const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => mapReceiptDoc(d.data()))
-      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return runWithFirestoreFallback(
+    OperationType.LIST,
+    path,
+    async () => {
+      const q = query(collection(db, path), where('ownerId', '==', uid), limit(50));
+      const snap = await getDocs(q);
+      return snap.docs
+        .map((d) => mapReceiptDoc(d.data()))
+        .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+    },
+    async () => {
+      const docs = await restRunQuery({
+        collectionId: 'receipts',
+        whereField: 'ownerId',
+        whereOp: 'EQUAL',
+        whereValue: uid,
+        limitCount: 50,
+      });
+      return docs
+        .map((d) => mapReceiptDoc(d.data))
+        .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+    }
+  );
 }
 
 export async function fetchAllReceiptsForAdmin(): Promise<Receipt[]> {
   const path = 'receipts';
-  try {
-    const q = query(collection(db, path), limit(100));
-    const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => mapReceiptDoc(d.data()))
-      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  return runWithFirestoreFallback(
+    OperationType.LIST,
+    path,
+    async () => {
+      const q = query(collection(db, path), limit(100));
+      const snap = await getDocs(q);
+      return snap.docs
+        .map((d) => mapReceiptDoc(d.data()))
+        .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+    },
+    async () => {
+      const docs = await restRunQuery({ collectionId: 'receipts', limitCount: 100 });
+      return docs
+        .map((d) => mapReceiptDoc(d.data))
+        .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+    }
+  );
 }
 
 export async function refundReceiptInCloud(receiptId: string): Promise<void> {
   const path = `receipts/${receiptId}`;
-  try {
-    await updateDoc(doc(db, 'receipts', receiptId), {
-      status: 'refunded',
-      updatedAt: serverTimestamp(),
-    });
-    await appendAuditLog('receipt_refund', 'receipt', receiptId, `ثبت مرجوعی برای رسید ${receiptId}`);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  await runWithFirestoreFallback(
+    OperationType.UPDATE,
+    path,
+    () =>
+      updateDoc(doc(db, 'receipts', receiptId), {
+        status: 'refunded',
+        updatedAt: serverTimestamp(),
+      }),
+    () =>
+      restCommitWrites([
+        {
+          type: 'update',
+          path,
+          data: {
+            status: 'refunded',
+            updatedAt: REST_SERVER_TIMESTAMP,
+          },
+        },
+      ])
+  );
+  await appendAuditLog('receipt_refund', 'receipt', receiptId, `ثبت مرجوعی برای رسید ${receiptId}`);
 }
 
 // ---------------------------------------------------------------------------
 // Roles (Admins & Staff)
 // ---------------------------------------------------------------------------
 export async function fetchRolesCollection(collectionName: 'admins' | 'staff'): Promise<RoleEntry[]> {
-  try {
-    const snap = await getDocs(query(collection(db, collectionName), limit(100)));
-    return snap.docs.map((d) => d.data() as RoleEntry);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, collectionName);
-  }
+  return runWithFirestoreFallback(
+    OperationType.LIST,
+    collectionName,
+    async () => {
+      const snap = await getDocs(query(collection(db, collectionName), limit(100)));
+      return snap.docs.map((d) => d.data() as RoleEntry);
+    },
+    async () => {
+      const docs = await restRunQuery({ collectionId: collectionName, limitCount: 100 });
+      return docs.map((d) => d.data as unknown as RoleEntry);
+    }
+  );
 }
 
 export async function grantRoleInCloud(
@@ -563,19 +788,35 @@ export async function grantRoleInCloud(
   if (!ID_REGEX.test(uid)) throw new Error('شناسه UID کاربر معتبر نیست.');
   const role: 'admin' | 'staff' = collectionName === 'admins' ? 'admin' : 'staff';
   const path = `${collectionName}/${uid}`;
-  try {
-    await setDoc(doc(db, collectionName, uid), {
-      uid,
-      email: entry.email.trim().slice(0, 120),
-      displayName: entry.displayName.trim().slice(0, 80),
-      role,
-      addedBy: user.uid,
-      createdAt: serverTimestamp(),
-    });
-    await appendAuditLog('role_grant', 'role', uid, `اعطای نقش ${role} به ${entry.email.trim()}`);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
+  const baseFields = {
+    uid,
+    email: entry.email.trim().slice(0, 120),
+    displayName: entry.displayName.trim().slice(0, 80),
+    role,
+    addedBy: user.uid,
+  };
+
+  await runWithFirestoreFallback(
+    OperationType.CREATE,
+    path,
+    () =>
+      setDoc(doc(db, collectionName, uid), {
+        ...baseFields,
+        createdAt: serverTimestamp(),
+      }),
+    () =>
+      restCommitWrites([
+        {
+          type: 'set',
+          path,
+          data: {
+            ...baseFields,
+            createdAt: REST_SERVER_TIMESTAMP,
+          },
+        },
+      ])
+  );
+  await appendAuditLog('role_grant', 'role', uid, `اعطای نقش ${role} به ${entry.email.trim()}`);
 }
 
 export async function revokeRoleInCloud(
@@ -584,12 +825,18 @@ export async function revokeRoleInCloud(
   email: string
 ): Promise<void> {
   const path = `${collectionName}/${uid}`;
-  try {
-    await deleteDoc(doc(db, collectionName, uid));
-    await appendAuditLog('role_revoke', 'role', uid, `لغو نقش ${collectionName === 'admins' ? 'admin' : 'staff'} از ${email}`);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
+  await runWithFirestoreFallback(
+    OperationType.DELETE,
+    path,
+    () => deleteDoc(doc(db, collectionName, uid)),
+    () => restCommitWrites([{ type: 'delete', path }])
+  );
+  await appendAuditLog(
+    'role_revoke',
+    'role',
+    uid,
+    `لغو نقش ${collectionName === 'admins' ? 'admin' : 'staff'} از ${email}`
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -597,35 +844,56 @@ export async function revokeRoleInCloud(
 // ---------------------------------------------------------------------------
 export async function fetchAuditLogs(): Promise<AuditLog[]> {
   const path = 'auditLogs';
-  try {
-    const snap = await getDocs(query(collection(db, path), limit(80)));
-    return snap.docs
-      .map((d) => {
-        const data = d.data();
-        return {
-          id: d.id,
-          actorId: String(data.actorId),
-          actorEmail: String(data.actorEmail),
-          action: data.action as AuditLog['action'],
-          targetType: data.targetType as AuditLog['targetType'],
-          targetId: String(data.targetId),
-          summary: String(data.summary),
-          createdAtIso: timestampToIso(data.createdAt),
-        };
-      })
-      .sort((a, b) => ((a.createdAtIso ?? '') < (b.createdAtIso ?? '') ? 1 : -1));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  const mapLog = (id: string, data: Record<string, unknown>): AuditLog => ({
+    id,
+    actorId: String(data.actorId),
+    actorEmail: String(data.actorEmail),
+    action: data.action as AuditLog['action'],
+    targetType: data.targetType as AuditLog['targetType'],
+    targetId: String(data.targetId),
+    summary: String(data.summary),
+    createdAtIso: timestampToIso(data.createdAt),
+  });
+
+  return runWithFirestoreFallback(
+    OperationType.LIST,
+    path,
+    async () => {
+      const snap = await getDocs(query(collection(db, path), limit(80)));
+      return snap.docs
+        .map((d) => mapLog(d.id, d.data()))
+        .sort((a, b) => ((a.createdAtIso ?? '') < (b.createdAtIso ?? '') ? 1 : -1));
+    },
+    async () => {
+      const docs = await restRunQuery({ collectionId: 'auditLogs', limitCount: 80 });
+      return docs
+        .map((d) => mapLog(d.id, d.data))
+        .sort((a, b) => ((a.createdAtIso ?? '') < (b.createdAtIso ?? '') ? 1 : -1));
+    }
+  );
 }
 
 export async function fetchStoreSettings(): Promise<StoreSettings | null> {
   const path = 'storeSettings/general';
   try {
+    await ensureFirestoreTransportReady();
+    if (shouldUseFirestoreRestBridge()) {
+      const snap = await restGetDoc(path);
+      return snap.exists && snap.data ? (snap.data as unknown as StoreSettings) : null;
+    }
     const snap = await getDoc(doc(db, 'storeSettings', 'general'));
     if (!snap.exists()) return null;
     return snap.data() as StoreSettings;
-  } catch {
+  } catch (error) {
+    if (isTransientFirestoreTransportError(error)) {
+      activateFirestoreRestBridge();
+      try {
+        const snap = await restGetDoc(path);
+        return snap.exists && snap.data ? (snap.data as unknown as StoreSettings) : null;
+      } catch {
+        return null;
+      }
+    }
     return null;
   }
 }
@@ -643,18 +911,40 @@ export async function saveStoreSettingsToCloud(settings: {
   if (!ID_REGEX.test(settings.terminalId.trim())) {
     throw new Error('شناسه پایانه فقط باید شامل حروف انگلیسی، عدد، - یا _ باشد.');
   }
-  try {
-    await setDoc(doc(db, 'storeSettings', 'general'), {
-      storeName: settings.storeName.trim().slice(0, 100),
-      terminalId: settings.terminalId.trim().slice(0, 32),
-      defaultVatEnabled: Boolean(settings.defaultVatEnabled),
-      vatPercent: Math.max(0, Math.min(30, Number(settings.vatPercent) || 0)),
-      receiptFooter: (settings.receiptFooter ?? '').trim().slice(0, 200),
-      updatedBy: user.uid,
-      updatedAt: serverTimestamp(),
-    });
-    await appendAuditLog('settings_update', 'settings', 'general', `به‌روزرسانی تنظیمات فروشگاه: ${settings.storeName.trim()}`);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+
+  const baseFields = {
+    storeName: settings.storeName.trim().slice(0, 100),
+    terminalId: settings.terminalId.trim().slice(0, 32),
+    defaultVatEnabled: Boolean(settings.defaultVatEnabled),
+    vatPercent: Math.max(0, Math.min(30, Number(settings.vatPercent) || 0)),
+    receiptFooter: (settings.receiptFooter ?? '').trim().slice(0, 200),
+    updatedBy: user.uid,
+  };
+
+  await runWithFirestoreFallback(
+    OperationType.WRITE,
+    path,
+    () =>
+      setDoc(doc(db, 'storeSettings', 'general'), {
+        ...baseFields,
+        updatedAt: serverTimestamp(),
+      }),
+    () =>
+      restCommitWrites([
+        {
+          type: 'set',
+          path,
+          data: {
+            ...baseFields,
+            updatedAt: REST_SERVER_TIMESTAMP,
+          },
+        },
+      ])
+  );
+  await appendAuditLog(
+    'settings_update',
+    'settings',
+    'general',
+    `به‌روزرسانی تنظیمات فروشگاه: ${settings.storeName.trim()}`
+  );
 }

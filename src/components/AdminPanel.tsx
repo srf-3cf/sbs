@@ -19,6 +19,12 @@ import {
   RefreshCw,
   RotateCcw,
   Lock,
+  Sparkles,
+  Wand2,
+  ShoppingBag,
+  Minus,
+  Loader2,
+  Image as ImageIcon,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -38,10 +44,19 @@ import {
   saveStoreSettingsToCloud,
   seedInitialCatalogToCloud,
 } from '../services/storeDb';
+import {
+  deleteAiBasketShowcase,
+  fetchAiStoreVisuals,
+  generateAiBasketShowcase,
+  generateAiProductImage,
+} from '../services/aiStudio';
 import { CATEGORIES } from '../data/products';
 import type {
   AuditLog,
+  BasketStylePreset,
   DiscountCode,
+  ManagerBasketItem,
+  ManagerBasketShowcase,
   Product,
   ProductCategory,
   Receipt,
@@ -49,14 +64,44 @@ import type {
   StoreSettings,
 } from '../types/store';
 import { formatDateTimeFa, formatNumberFa, formatToman, toEnglishDigits } from '../utils/format';
+import { getProductVisual } from '../utils/storeVisuals';
 import { BOOTSTRAPPED_ADMIN_EMAIL } from '../lib/firebase';
 import BarcodeSvg, { computeEan13CheckDigit } from './BarcodeSvg';
 import CategoryThumb from './CategoryThumb';
 
-type AdminSubTab = 'products' | 'promos' | 'orders' | 'roles' | 'audit';
+type AdminSubTab = 'products' | 'aiStudio' | 'promos' | 'orders' | 'roles' | 'audit';
+
+const BASKET_STYLE_OPTIONS: Array<{
+  id: BasketStylePreset;
+  label: string;
+  desc: string;
+}> = [
+  {
+    id: 'wicker-morning',
+    label: 'سبد حصیری صبحگاهی',
+    desc: 'چیدمان در سبد حصیری دست‌بافت روی پارچه کتان کرم با نور طبیعی صبح',
+  },
+  {
+    id: 'marble-botanical',
+    label: 'سنگ مرمر و گیاه',
+    desc: 'چیدمان ادیتوریال و مجله‌ای روی کانتر مرمر کرم با برگ‌های اکالیپتوس',
+  },
+  {
+    id: 'emerald-gift',
+    label: 'جعبه هدیه زمردی',
+    desc: 'بسته‌بندی لوکس زمردی با روبان ساتن و نور گرم زعفرانی برای هدیه',
+  },
+  {
+    id: 'artisan-wood',
+    label: 'پیشخوان چوبی فروشگاه',
+    desc: 'چیدمان گرم روی تخته چوب بلوط کنار ظروف سرامیکی سوپرمارکت',
+  },
+];
 
 interface AdminPanelProps {
   storeSettings: StoreSettings;
+  curatedBaskets?: ManagerBasketShowcase[];
+  onBasketsUpdated?: (baskets: ManagerBasketShowcase[]) => void;
   onSettingsUpdated: (settings: StoreSettings) => void;
   onCatalogChanged: () => void;
   onInspectReceipt: (receipt: Receipt) => void;
@@ -64,6 +109,8 @@ interface AdminPanelProps {
 
 export default function AdminPanel({
   storeSettings,
+  curatedBaskets = [],
+  onBasketsUpdated,
   onSettingsUpdated,
   onCatalogChanged,
   onInspectReceipt,
@@ -114,6 +161,30 @@ export default function AdminPanel({
   const [pActive, setPActive] = useState(true);
   const [pError, setPError] = useState<string | null>(null);
   const [pSaving, setPSaving] = useState(false);
+  const [pAiAutoGenerate, setPAiAutoGenerate] = useState(true);
+  const [pAiGenerating, setPAiGenerating] = useState(false);
+  const [pAiFeedback, setPAiFeedback] = useState<{
+    ok: boolean;
+    text: string;
+    needsPaidKey?: boolean;
+  } | null>(null);
+
+  // AI Curated Basket Studio state
+  const [baskets, setBaskets] = useState<ManagerBasketShowcase[]>(curatedBaskets);
+  const [bTitle, setBTitle] = useState('');
+  const [bSubtitle, setBSubtitle] = useState('');
+  const [bStylePreset, setBStylePreset] = useState<BasketStylePreset>('wicker-morning');
+  const [bItems, setBItems] = useState<Record<string, number>>({});
+  const [bGenerateMissingItems, setBGenerateMissingItems] = useState(true);
+  const [bGenerating, setBGenerating] = useState(false);
+  const [bSearch, setBSearch] = useState('');
+  const [bFeedback, setBFeedback] = useState<{
+    ok: boolean;
+    text: string;
+    needsPaidKey?: boolean;
+  } | null>(null);
+  const [singleGenBarcode, setSingleGenBarcode] = useState<string | null>(null);
+  const [deletingBasketId, setDeletingBasketId] = useState<string | null>(null);
 
   // Promo form state
   const [showPromoModal, setShowPromoModal] = useState(false);
@@ -154,12 +225,21 @@ export default function AdminPanel({
     setSFooter(storeSettings.receiptFooter ?? '');
   }, [storeSettings]);
 
+  useEffect(() => {
+    setBaskets(curatedBaskets);
+  }, [curatedBaskets]);
+
   const loadData = useCallback(async () => {
     if (!isStaff) return;
     setLoading(true);
     try {
-      const prods = await fetchAllProductsForStaff();
+      const [prods, visuals] = await Promise.all([
+        fetchAllProductsForStaff(),
+        fetchAiStoreVisuals(),
+      ]);
       setProducts(prods);
+      setBaskets(visuals.baskets);
+      onBasketsUpdated?.(visuals.baskets);
 
       if (isAdmin) {
         const [promoData, orderData, staffData, adminData, logData] = await Promise.all([
@@ -181,7 +261,7 @@ export default function AdminPanel({
     } finally {
       setLoading(false);
     }
-  }, [isAdmin, isStaff]);
+  }, [isAdmin, isStaff, onBasketsUpdated]);
 
   useEffect(() => {
     void loadData();
@@ -230,6 +310,9 @@ export default function AdminPanel({
     setPDesc('');
     setPActive(true);
     setPError(null);
+    setPAiAutoGenerate(true);
+    setPAiGenerating(false);
+    setPAiFeedback(null);
     setShowProductModal(true);
   };
 
@@ -246,12 +329,60 @@ export default function AdminPanel({
     setPDesc(p.description ?? '');
     setPActive(p.isActive !== false);
     setPError(null);
+    setPAiAutoGenerate(false);
+    setPAiGenerating(false);
+    setPAiFeedback(null);
     setShowProductModal(true);
+  };
+
+  const handleGenerateModalProductImage = async () => {
+    const cleanBarcode = toEnglishDigits(pBarcode).trim();
+    const cleanName = pName.trim();
+    if (!cleanName || !cleanBarcode) {
+      setPAiFeedback({
+        ok: false,
+        text: 'ابتدا نام کالا و بارکد را وارد کنید تا هوش مصنوعی تصویر دقیق بسازد.',
+      });
+      return;
+    }
+    if (!user) return;
+    setPAiGenerating(true);
+    setPAiFeedback(null);
+    try {
+      const idToken = await user.getIdToken();
+      const res = await generateAiProductImage({
+        idToken,
+        barcode: cleanBarcode,
+        name: cleanName,
+        brand: pBrand.trim() || 'متفرقه',
+        category: pCategory,
+        unit: pUnit.trim() || '۱ عدد',
+        description: pDesc.trim(),
+      });
+      if (res.ok) {
+        setPAiFeedback({
+          ok: true,
+          text: `تصویر اختصاصی برای «${cleanName}» ساخته و در فروشگاه ثبت شد.`,
+        });
+      } else {
+        setPAiFeedback({
+          ok: false,
+          text: res.error || 'تولید تصویر ناموفق بود.',
+          needsPaidKey: res.needsPaidKey,
+        });
+      }
+    } finally {
+      setPAiGenerating(false);
+    }
   };
 
   const handleSaveProduct = async (e: FormEvent) => {
     e.preventDefault();
     setPError(null);
+    const cleanBarcode = toEnglishDigits(pBarcode).trim();
+    const cleanName = pName.trim();
+    const cleanBrand = pBrand.trim() || 'متفرقه';
+    const cleanUnit = pUnit.trim() || '۱ عدد';
     const priceNum = Number(toEnglishDigits(pPrice).replace(/[^0-9]/g, ''));
     const stockNum = Number(toEnglishDigits(pStock).replace(/[^0-9]/g, ''));
 
@@ -259,11 +390,11 @@ export default function AdminPanel({
     try {
       await saveProductToCloud(
         {
-          barcode: toEnglishDigits(pBarcode).trim(),
-          name: pName.trim(),
-          brand: pBrand.trim() || 'متفرقه',
+          barcode: cleanBarcode,
+          name: cleanName,
+          brand: cleanBrand,
           category: pCategory,
-          unit: pUnit.trim() || '۱ عدد',
+          unit: cleanUnit,
           price: priceNum,
           stock: Number.isFinite(stockNum) ? stockNum : 0,
           sku: pSku.trim(),
@@ -272,14 +403,203 @@ export default function AdminPanel({
         },
         Boolean(editingProduct)
       );
+
+      let imageNote = '';
+      if (!editingProduct && pAiAutoGenerate && user) {
+        const currentVisual = getProductVisual(pCategory, cleanBarcode, cleanName);
+        if (!currentVisual.isAiGenerated) {
+          try {
+            const idToken = await user.getIdToken();
+            const aiRes = await generateAiProductImage({
+              idToken,
+              barcode: cleanBarcode,
+              name: cleanName,
+              brand: cleanBrand,
+              category: pCategory,
+              unit: cleanUnit,
+              description: pDesc.trim(),
+            });
+            if (aiRes.ok) {
+              imageNote = ' و تصویر محصول با AI ساخته شد.';
+            } else if (aiRes.needsPaidKey) {
+              imageNote = ' (ساخت تصویر AI نیازمند کلید دارای صورت‌حساب در Settings > Secrets است)';
+            }
+          } catch {
+            // Do not fail database save if AI generation had a transient error
+          }
+        }
+      }
+
       setShowProductModal(false);
-      notify(editingProduct ? 'کالا با موفقیت ویرایش شد.' : 'کالای جدید در دیتابیس ثبت شد.');
+      notify(
+        editingProduct
+          ? 'کالا با موفقیت ویرایش شد.'
+          : `کالای جدید در دیتابیس ثبت شد${imageNote}`
+      );
       await loadData();
       onCatalogChanged();
     } catch (err) {
       setPError(err instanceof Error ? err.message : 'ثبت کالا با خطا مواجه شد.');
     } finally {
       setPSaving(false);
+    }
+  };
+
+  const selectedBasketItemsList = useMemo<ManagerBasketItem[]>(() => {
+    const prodMap = new Map(products.map((p) => [p.barcode, p]));
+    return Object.entries(bItems)
+      .filter(([, qty]) => qty > 0)
+      .map(([barcode, qty]) => {
+        const p = prodMap.get(barcode);
+        if (!p) return null;
+        return {
+          barcode: p.barcode,
+          name: p.name,
+          brand: p.brand,
+          category: p.category,
+          unit: p.unit,
+          price: p.price,
+          quantity: qty,
+        };
+      })
+      .filter((x): x is ManagerBasketItem => Boolean(x));
+  }, [bItems, products]);
+
+  const selectedBasketTotal = useMemo(
+    () => selectedBasketItemsList.reduce((s, it) => s + it.price * it.quantity, 0),
+    [selectedBasketItemsList]
+  );
+
+  const basketCatalogFiltered = useMemo(() => {
+    const q = toEnglishDigits(bSearch.trim().toLowerCase());
+    return products
+      .filter((p) => p.isActive !== false)
+      .filter((p) => {
+        if (!q) return true;
+        return (
+          p.name.toLowerCase().includes(q) ||
+          p.brand.toLowerCase().includes(q) ||
+          p.category.toLowerCase().includes(q)
+        );
+      });
+  }, [products, bSearch]);
+
+  const productsMissingDedicatedPhoto = useMemo(
+    () =>
+      products.filter((p) => {
+        const vis = getProductVisual(p.category, p.barcode, p.name);
+        return !vis.isDedicated;
+      }),
+    [products]
+  );
+
+  const handleAdjustBasketItem = (barcode: string, delta: number) => {
+    setBItems((prev) => {
+      const nextQty = (prev[barcode] ?? 0) + delta;
+      if (nextQty <= 0) {
+        const copy = { ...prev };
+        delete copy[barcode];
+        return copy;
+      }
+      return { ...prev, [barcode]: Math.min(20, nextQty) };
+    });
+  };
+
+  const handleGenerateBasketShowcase = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    if (!bTitle.trim()) {
+      setBFeedback({ ok: false, text: 'عنوان سبد پیشنهادی را وارد کنید.' });
+      return;
+    }
+    if (selectedBasketItemsList.length === 0) {
+      setBFeedback({ ok: false, text: 'حداقل یک کالا را داخل سبد بچینید.' });
+      return;
+    }
+
+    setBGenerating(true);
+    setBFeedback(null);
+    try {
+      const idToken = await user.getIdToken();
+      const res = await generateAiBasketShowcase({
+        idToken,
+        title: bTitle.trim(),
+        subtitle: bSubtitle.trim() || undefined,
+        stylePreset: bStylePreset,
+        items: selectedBasketItemsList,
+        generateMissingItemPhotos: bGenerateMissingItems,
+      });
+
+      if (res.ok && res.baskets) {
+        setBaskets(res.baskets);
+        onBasketsUpdated?.(res.baskets);
+        setBTitle('');
+        setBSubtitle('');
+        setBItems({});
+        const extraNote =
+          res.generatedItemCount && res.generatedItemCount > 0
+            ? ` + تصویر ${formatNumberFa(res.generatedItemCount)} کالای داخل سبد نیز تولید شد.`
+            : '';
+        setBFeedback({
+          ok: true,
+          text: `سبد شکیل با هوش مصنوعی طراحی و در فروشگاه منتشر شد.${extraNote}`,
+        });
+      } else {
+        setBFeedback({
+          ok: false,
+          text: res.error || 'ساخت سبد هوشمند ناموفق بود.',
+          needsPaidKey: res.needsPaidKey,
+        });
+      }
+    } finally {
+      setBGenerating(false);
+    }
+  };
+
+  const handleGenerateSingleCatalogImage = async (product: Product) => {
+    if (!user) return;
+    setSingleGenBarcode(product.barcode);
+    setBFeedback(null);
+    try {
+      const idToken = await user.getIdToken();
+      const res = await generateAiProductImage({
+        idToken,
+        barcode: product.barcode,
+        name: product.name,
+        brand: product.brand,
+        category: product.category,
+        unit: product.unit,
+        description: product.description,
+      });
+      if (res.ok) {
+        notify(`تصویر «${product.name}» با هوش مصنوعی ساخته شد.`);
+      } else {
+        setBFeedback({
+          ok: false,
+          text: res.error || 'تولید تصویر ناموفق بود.',
+          needsPaidKey: res.needsPaidKey,
+        });
+      }
+    } finally {
+      setSingleGenBarcode(null);
+    }
+  };
+
+  const handleDeleteBasket = async (id: string) => {
+    if (!user) return;
+    setDeletingBasketId(id);
+    try {
+      const idToken = await user.getIdToken();
+      const res = await deleteAiBasketShowcase({ idToken, id });
+      if (res.ok && res.baskets) {
+        setBaskets(res.baskets);
+        onBasketsUpdated?.(res.baskets);
+        notify('سبد پیشنهادی حذف شد.');
+      } else {
+        notify(res.error || 'حذف سبد ناموفق بود.', 'err');
+      }
+    } finally {
+      setDeletingBasketId(null);
     }
   };
 
@@ -558,6 +878,7 @@ export default function AdminPanel({
       <div className="flex items-center gap-1.5 p-1.5 store-card rounded-2xl overflow-x-auto no-scrollbar">
         {[
           { id: 'products' as AdminSubTab, label: 'اقلام و موجودی', Icon: Package, show: true },
+          { id: 'aiStudio' as AdminSubTab, label: 'استودیو سبد و تصاویر AI', Icon: Sparkles, show: true },
           { id: 'promos' as AdminSubTab, label: 'کدهای تخفیف', Icon: Tag, show: isAdmin },
           { id: 'orders' as AdminSubTab, label: 'رسیدها و فروش', Icon: ReceiptText, show: isAdmin },
           { id: 'roles' as AdminSubTab, label: 'کاربران و نقش‌ها', Icon: Users, show: isAdmin },
@@ -748,6 +1069,351 @@ export default function AdminPanel({
               </table>
             </div>
           )}
+        </div>
+      )}
+
+      {/* TAB 1.5: AI Curated Basket & Product Image Studio */}
+      {subTab === 'aiStudio' && (
+        <div className="space-y-5">
+          {bFeedback && (
+            <div
+              className={`p-4 rounded-2xl border text-xs sm:text-sm font-medium ${
+                bFeedback.ok
+                  ? 'bg-[#0B5D47]/[0.07] border-[#0B5D47]/25 text-[#0B5D47]'
+                  : 'bg-red-50 border-red-200 text-[#B91C1C]'
+              }`}
+            >
+              <p>{bFeedback.text}</p>
+              {bFeedback.needsPaidKey && (
+                <p className="text-xs mt-1 text-[#5B645E]">
+                  برای فعال‌سازی ساخت تصویر با مدل Gemini، در منوی Settings &gt; Secrets یک کلید دارای صورت‌حساب انتخاب کنید.
+                </p>
+              )}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            {/* Curated Basket Builder */}
+            <form
+              onSubmit={handleGenerateBasketShowcase}
+              className="lg:col-span-7 store-card rounded-3xl p-5 space-y-4"
+            >
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-[#FCF3E3] text-[#A66A14] border border-[#E7C98F]/60 flex items-center justify-center shrink-0">
+                  <Wand2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h2 className="text-base font-extrabold text-[#14211C]">
+                    چیدمان سبد شکیل و تصویرسازی خودکار با هوش مصنوعی
+                  </h2>
+                  <p className="text-xs text-[#5B645E] mt-0.5 leading-relaxed">
+                    اقلام مورد نظر را داخل سبد بچینید و سبک بصری را انتخاب کنید؛ AI تصویر تبلیغاتی یکپارچه سبد و عکس اقلام را در صفحه فروشگاه قرار می‌دهد.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-[#2E3C36] mb-1">
+                    عنوان سبد پیشنهادی *
+                  </label>
+                  <input
+                    type="text"
+                    value={bTitle}
+                    onChange={(e) => setBTitle(e.target.value)}
+                    placeholder="مثلاً سبد صبحانه ویژه آخر هفته"
+                    className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] focus:border-[#0B5D47] focus:bg-white focus:outline-none text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#2E3C36] mb-1">
+                    زیرعنوان تبلیغاتی (اختیاری)
+                  </label>
+                  <input
+                    type="text"
+                    value={bSubtitle}
+                    onChange={(e) => setBSubtitle(e.target.value)}
+                    placeholder="لبنیات تازه، نوشیدنی و خواربار منتخب روز"
+                    className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] focus:border-[#0B5D47] focus:bg-white focus:outline-none text-sm"
+                  />
+                </div>
+              </div>
+
+              {/* Visual Aesthetic Presets */}
+              <div>
+                <label className="block text-xs font-semibold text-[#2E3C36] mb-2">
+                  سبک عکاسی و چیدمان سبد
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {BASKET_STYLE_OPTIONS.map((opt) => {
+                    const active = bStylePreset === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setBStylePreset(opt.id)}
+                        className={`p-3 rounded-2xl border text-right transition-all cursor-pointer ${
+                          active
+                            ? 'bg-[#0B5D47]/[0.06] border-[#0B5D47] ring-2 ring-[#0B5D47]/15'
+                            : 'bg-[#FAF7F2] border-[#E6DFD3] hover:border-[#0B5D47]/50'
+                        }`}
+                      >
+                        <p className={`text-xs font-bold ${active ? 'text-[#0B5D47]' : 'text-[#14211C]'}`}>
+                          {opt.label}
+                        </p>
+                        <p className="text-[11px] text-[#5B645E] mt-0.5 leading-snug">
+                          {opt.desc}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Pick Products to Arrange in Basket */}
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-[#2E3C36]">
+                    انتخاب و چیدن اقلام داخل سبد ({formatNumberFa(selectedBasketItemsList.length)} کالا)
+                  </label>
+                  <div className="relative w-full sm:w-56">
+                    <Search className="w-3.5 h-3.5 text-[#5B645E] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="search"
+                      value={bSearch}
+                      onChange={(e) => setBSearch(e.target.value)}
+                      placeholder="جستجوی کالا..."
+                      className="w-full min-h-[34px] pr-8 pl-3 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div className="max-h-64 overflow-y-auto rounded-2xl border border-[#E6DFD3] bg-[#FAF7F2] divide-y divide-[#EFEAE0]">
+                  {basketCatalogFiltered.length === 0 ? (
+                    <p className="p-6 text-center text-xs text-[#5B645E]">
+                      ابتدا در بخش اقلام، کالاهای فروشگاه را ثبت یا بارگذاری کنید.
+                    </p>
+                  ) : (
+                    basketCatalogFiltered.map((prod) => {
+                      const qty = bItems[prod.barcode] ?? 0;
+                      return (
+                        <div
+                          key={prod.barcode}
+                          className={`px-3 py-2.5 flex items-center justify-between gap-2.5 ${
+                            qty > 0 ? 'bg-[#0B5D47]/[0.05]' : ''
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <CategoryThumb
+                              category={prod.category}
+                              barcode={prod.barcode}
+                              productName={prod.name}
+                              alt={prod.name}
+                              className="w-10 h-10 rounded-xl shrink-0 ring-1 ring-black/5"
+                            />
+                            <div className="min-w-0">
+                              <p className="text-xs font-bold text-[#14211C] truncate">{prod.name}</p>
+                              <p className="text-[11px] text-[#5B645E] tabular-nums truncate">
+                                {prod.brand} · {formatToman(prod.price)}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {qty > 0 ? (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => handleAdjustBasketItem(prod.barcode, -1)}
+                                  className="w-7 h-7 rounded-lg bg-white border border-[#E6DFD3] flex items-center justify-center cursor-pointer hover:border-[#0B5D47]"
+                                >
+                                  <Minus className="w-3.5 h-3.5" />
+                                </button>
+                                <span className="w-6 text-center text-xs font-extrabold text-[#0B5D47] tabular-nums">
+                                  {formatNumberFa(qty)}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleAdjustBasketItem(prod.barcode, 1)}
+                                  className="w-7 h-7 rounded-lg bg-[#0B5D47] text-white flex items-center justify-center cursor-pointer"
+                                >
+                                  <Plus className="w-3.5 h-3.5" />
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleAdjustBasketItem(prod.barcode, 1)}
+                                className="min-h-[30px] px-2.5 rounded-lg bg-white border border-[#E6DFD3] hover:border-[#0B5D47] text-xs font-semibold text-[#14211C] flex items-center gap-1 cursor-pointer"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                                <span>افزودن</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 rounded-2xl bg-[#FAF7F2] border border-[#E6DFD3] px-3.5 py-2.5 text-xs text-[#2E3C36]">
+                <span>ساخت خودکار تصویر تکی برای اقلامِ سبد که هنوز عکس اختصاصی ندارند</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={bGenerateMissingItems}
+                  onClick={() => setBGenerateMissingItems((v) => !v)}
+                  className={`relative w-10 h-6 rounded-full transition-colors cursor-pointer shrink-0 ${
+                    bGenerateMissingItems ? 'bg-[#0B5D47]' : 'bg-[#D6CEC0]'
+                  }`}
+                >
+                  <span
+                    className={`absolute top-1 w-4 h-4 rounded-full bg-white transition-all ${
+                      bGenerateMissingItems ? 'left-1' : 'left-5'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="pt-1 flex flex-wrap items-center justify-between gap-3">
+                <div className="text-xs text-[#5B645E] tabular-nums">
+                  مجموع قیمت سبد:{' '}
+                  <span className="font-extrabold text-[#0B5D47]">
+                    {formatToman(selectedBasketTotal)}
+                  </span>
+                </div>
+                <button
+                  type="submit"
+                  disabled={bGenerating || selectedBasketItemsList.length === 0}
+                  className="btn-store-primary min-h-[44px] px-5 rounded-xl text-white text-xs sm:text-sm font-bold flex items-center gap-2 disabled:opacity-60 cursor-pointer"
+                >
+                  {bGenerating ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-4 h-4" />
+                  )}
+                  <span>
+                    {bGenerating
+                      ? 'در حال عکاسی و چیدمان شکیل با AI...'
+                      : 'طراحی و انتشار سبد شکیل با AI'}
+                  </span>
+                </button>
+              </div>
+            </form>
+
+            {/* Right Column: Published AI Baskets & Missing Product Photos */}
+            <div className="lg:col-span-5 space-y-5">
+              <div className="store-card rounded-3xl p-5 space-y-3.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-extrabold text-[#14211C] flex items-center gap-2">
+                    <ShoppingBag className="w-4 h-4 text-[#0B5D47]" />
+                    <span>سبدهای منتشرشده ({formatNumberFa(baskets.length)})</span>
+                  </h3>
+                </div>
+
+                {baskets.length === 0 ? (
+                  <p className="text-xs text-[#5B645E] py-6 text-center leading-relaxed">
+                    هنوز سبدی طراحی نشده است. پس از چیدمان در فرم کناری، تصویر سبد برای همه مشتریان نمایش داده می‌شود.
+                  </p>
+                ) : (
+                  <div className="space-y-3 max-h-[420px] overflow-y-auto">
+                    {baskets.map((basket) => (
+                      <div
+                        key={basket.id}
+                        className="rounded-2xl border border-[#E6DFD3] bg-[#FAF7F2] overflow-hidden"
+                      >
+                        <div className="relative aspect-[16/9] w-full bg-[#0E221B]">
+                          <img
+                            src={basket.heroImageUrl}
+                            alt={basket.title}
+                            className="w-full h-full object-cover"
+                          />
+                          <button
+                            type="button"
+                            disabled={deletingBasketId === basket.id}
+                            onClick={() => void handleDeleteBasket(basket.id)}
+                            title="حذف سبد"
+                            className="absolute top-2 left-2 min-h-[30px] px-2.5 rounded-lg bg-[#0B1C16]/80 hover:bg-[#B91C1C] text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+                          >
+                            {deletingBasketId === basket.id ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Trash2 className="w-3 h-3" />
+                            )}
+                            <span>حذف</span>
+                          </button>
+                        </div>
+                        <div className="p-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="text-xs font-bold text-[#14211C] truncate">{basket.title}</p>
+                            <span className="text-xs font-extrabold text-[#0B5D47] tabular-nums shrink-0">
+                              {formatToman(basket.totalPrice)}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-[#5B645E] mt-1">
+                            {basket.items.map((it) => `${it.name} (${formatNumberFa(it.quantity)})`).join(' · ')}
+                          </p>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Quick Catalog Photo Upgrades */}
+              <div className="store-card rounded-3xl p-5 space-y-3">
+                <div>
+                  <h3 className="text-sm font-extrabold text-[#14211C] flex items-center gap-2">
+                    <ImageIcon className="w-4 h-4 text-[#A66A14]" />
+                    <span>تولید تصویر اختصاصی بر اساس نام کالا</span>
+                  </h3>
+                  <p className="text-xs text-[#5B645E] mt-0.5">
+                    کالاهایی که هنوز عکس اختصاصی ندارند را با یک کلیک تصویرسازی کنید.
+                  </p>
+                </div>
+
+                {productsMissingDedicatedPhoto.length === 0 ? (
+                  <p className="text-xs text-[#0B5D47] font-medium py-3">
+                    همه کالاهای فعلی فروشگاه دارای تصویر اختصاصی هستند.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-[#EFEAE0] max-h-60 overflow-y-auto">
+                    {productsMissingDedicatedPhoto.map((prod) => {
+                      const busy = singleGenBarcode === prod.barcode;
+                      return (
+                        <div
+                          key={prod.barcode}
+                          className="py-2.5 flex items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-[#14211C] truncate">{prod.name}</p>
+                            <p className="text-[11px] text-[#5B645E] truncate">
+                              {prod.category} · {prod.brand}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={Boolean(singleGenBarcode)}
+                            onClick={() => void handleGenerateSingleCatalogImage(prod)}
+                            className="min-h-[32px] px-3 rounded-lg bg-[#0B5D47]/10 hover:bg-[#0B5D47] text-[#0B5D47] hover:text-white text-[11px] font-bold flex items-center gap-1.5 cursor-pointer transition-colors shrink-0 disabled:opacity-50"
+                          >
+                            {busy ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Sparkles className="w-3.5 h-3.5" />
+                            )}
+                            <span>{busy ? 'در حال ساخت...' : 'ساخت تصویر AI'}</span>
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
         </div>
       )}
 
@@ -1267,6 +1933,76 @@ export default function AdminPanel({
                 />
               </div>
 
+              <div className="rounded-2xl border border-[#E6DFD3] bg-white p-3.5 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <CategoryThumb
+                    category={pCategory}
+                    barcode={toEnglishDigits(pBarcode).trim()}
+                    productName={pName.trim()}
+                    alt={pName || 'پیش‌نمایش کالا'}
+                    className="w-16 h-16 rounded-xl shrink-0 ring-1 ring-black/5"
+                  />
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-[#14211C] truncate">
+                      {pName.trim() || 'پیش‌نمایش تصویر کالا'}
+                    </p>
+                    <p className="text-[11px] text-[#5B645E] mt-0.5 leading-snug">
+                      {getProductVisual(pCategory, toEnglishDigits(pBarcode).trim(), pName.trim()).isAiGenerated
+                        ? 'تصویر اختصاصی ساخته‌شده با هوش مصنوعی'
+                        : 'هوش مصنوعی بر اساس نام کالا تصویر واقعی و استودیویی می‌سازد.'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={pAiGenerating || !pName.trim()}
+                  onClick={() => void handleGenerateModalProductImage()}
+                  className="min-h-[38px] px-3 rounded-xl bg-[#0B5D47]/10 hover:bg-[#0B5D47] text-[#0B5D47] hover:text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors shrink-0 disabled:opacity-50"
+                >
+                  {pAiGenerating ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  <span>{pAiGenerating ? 'در حال ساخت...' : 'ساخت تصویر با AI'}</span>
+                </button>
+              </div>
+
+              {pAiFeedback && (
+                <div
+                  className={`text-xs rounded-xl px-3 py-2 border ${
+                    pAiFeedback.ok
+                      ? 'bg-[#0B5D47]/[0.07] border-[#0B5D47]/20 text-[#0B5D47]'
+                      : 'bg-red-50 border-red-200 text-[#B91C1C]'
+                  }`}
+                >
+                  <p>{pAiFeedback.text}</p>
+                  {pAiFeedback.needsPaidKey && (
+                    <p className="text-[11px] mt-1 text-[#5B645E]">
+                      در منوی Settings &gt; Secrets یک کلید API دارای صورت‌حساب انتخاب کنید.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {!editingProduct && (
+                <div className="flex items-center justify-between text-xs text-[#2E3C36] pt-1">
+                  <span className="flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-[#0B5D47]" />
+                    تولید خودکار تصویر متناسب با نام کالا هنگام ثبت نهایی
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={pAiAutoGenerate}
+                    onClick={() => setPAiAutoGenerate((v) => !v)}
+                    className={`relative w-10 h-6 rounded-full transition-colors cursor-pointer ${pAiAutoGenerate ? 'bg-[#0B5D47]' : 'bg-[#D6CEC0]'}`}
+                  >
+                    <span className={`absolute top-1 w-4 h-4 rounded-full bg-white transition-all ${pAiAutoGenerate ? 'left-1' : 'left-5'}`} />
+                  </button>
+                </div>
+              )}
+
               <div className="flex items-center justify-between text-xs text-[#2E3C36] pt-1">
                 <span>فعال و قابل اسکن توسط مشتریان در فروشگاه</span>
                 <button
@@ -1288,9 +2024,18 @@ export default function AdminPanel({
                 <button
                   type="submit"
                   disabled={pSaving}
-                  className="btn-store-primary flex-1 min-h-[46px] rounded-xl disabled:opacity-60 text-white text-sm font-bold cursor-pointer"
+                  className="btn-store-primary flex-1 min-h-[46px] rounded-xl disabled:opacity-60 text-white text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  {pSaving ? 'در حال ذخیره...' : editingProduct ? 'ذخیره تغییرات' : 'ثبت کالا در دیتابیس'}
+                  {pSaving && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>
+                    {pSaving
+                      ? !editingProduct && pAiAutoGenerate
+                        ? 'در حال ثبت و ساخت تصویر...'
+                        : 'در حال ذخیره...'
+                      : editingProduct
+                        ? 'ذخیره تغییرات'
+                        : 'ثبت کالا در دیتابیس'}
+                  </span>
                 </button>
                 <button
                   type="button"

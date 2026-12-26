@@ -7,7 +7,6 @@ import {
   Lock,
   CheckCircle2,
   Loader2,
-  Plus,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import type { PaymentMethod } from '../types/store';
@@ -16,7 +15,6 @@ import {
   formatCardNumber,
   formatNumberFa,
   formatToman,
-  maskCardNumber,
   toEnglishDigits,
 } from '../utils/format';
 
@@ -24,22 +22,14 @@ interface PaymentModalProps {
   total: number;
   itemCount: number;
   walletBalance: number;
-  onTopUpWallet: (amount: number) => void;
   onClose: () => void;
-  onConfirmPayment: (details: {
-    method: PaymentMethod;
-    paymentLabel: string;
-    cardMasked?: string;
-    bankName?: string;
-    customerNote?: string;
-  }) => void;
+  onConfirmPayment: (paymentMethod: PaymentMethod) => Promise<void>;
 }
 
 export default function PaymentModal({
   total,
   itemCount,
   walletBalance,
-  onTopUpWallet,
   onClose,
   onConfirmPayment,
 }: PaymentModalProps) {
@@ -49,7 +39,6 @@ export default function PaymentModal({
   const [cvv2, setCvv2] = useState('482');
   const [otp, setOtp] = useState('');
   const [otpTimer, setOtpTimer] = useState(0);
-  const [customerNote, setCustomerNote] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [processing, setProcessing] = useState(false);
 
@@ -72,7 +61,7 @@ export default function PaymentModal({
     setError(null);
   };
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
 
@@ -96,34 +85,21 @@ export default function PaymentModal({
     }
 
     if (method === 'wallet' && insufficientWallet) {
-      setError('موجودی کیف پول کافی نیست. می‌توانید موجودی را شارژ کنید یا روش کارت بانکی را انتخاب کنید.');
+      setError('موجودی کیف پول برای پرداخت این فاکتور کافی نیست. لطفاً از روش کارت شتاب یا کد QR استفاده کنید.');
       return;
     }
 
     setProcessing(true);
-    setTimeout(() => {
-      if (method === 'card') {
-        onConfirmPayment({
-          method: 'card',
-          paymentLabel: 'پرداخت اینترنتی شتاب',
-          cardMasked: maskCardNumber(rawCardDigits),
-          bankName: detectedBank ?? 'کارت شتاب',
-          customerNote: customerNote.trim() || undefined,
-        });
-      } else if (method === 'wallet') {
-        onConfirmPayment({
-          method: 'wallet',
-          paymentLabel: 'کیف پول اسکن‌پی',
-          customerNote: customerNote.trim() || undefined,
-        });
-      } else {
-        onConfirmPayment({
-          method: 'qr',
-          paymentLabel: 'پرداخت با QR بانکی',
-          customerNote: customerNote.trim() || undefined,
-        });
-      }
-    }, 1200);
+    try {
+      await onConfirmPayment(method);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'ثبت تراکنش و صدور رسید ناموفق بود. لطفاً دوباره تلاش کنید.'
+      );
+      setProcessing(false);
+    }
   };
 
   const formatExpiry = (val: string) => {
@@ -322,21 +298,10 @@ export default function PaymentModal({
                 </span>
               </div>
               {insufficientWallet ? (
-                <div className="flex flex-col gap-2.5 pt-2 border-t border-[#E6DFD3]">
+                <div className="pt-2 border-t border-[#E6DFD3]">
                   <p className="text-xs text-[#B91C1C]">
-                    موجودی فعلی برای پرداخت این فاکتور کافی نیست.
+                    موجودی کیف پول برای پرداخت این فاکتور کافی نیست. لطفاً از روش کارت شتاب یا کد QR استفاده کنید.
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onTopUpWallet(Math.max(500_000, total - walletBalance + 200_000));
-                      setError(null);
-                    }}
-                    className="min-h-[42px] px-4 rounded-xl border border-[#0B5D47] text-[#0B5D47] hover:bg-[#0B5D47]/5 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>افزایش موجودی آزمایشی کیف پول</span>
-                  </button>
                 </div>
               ) : (
                 <div className="flex items-center gap-2 text-xs text-[#0B5D47] pt-2 border-t border-[#E6DFD3]">
@@ -367,21 +332,6 @@ export default function PaymentModal({
               </p>
             </div>
           )}
-
-          {/* Optional Note */}
-          <div>
-            <label htmlFor="receipt-note" className="block text-xs font-medium text-[#5B645E] mb-1.5">
-              یادداشت روی رسید (اختیاری)
-            </label>
-            <input
-              id="receipt-note"
-              type="text"
-              value={customerNote}
-              onChange={(e) => setCustomerNote(e.target.value)}
-              placeholder="مثلاً خرید هفتگی منزل"
-              className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] focus:border-[#0B5D47] focus:bg-white focus:ring-4 focus:ring-[#0B5D47]/10 focus:outline-none text-sm transition-all"
-            />
-          </div>
 
           {error && (
             <div className="text-xs text-[#B91C1C] bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">

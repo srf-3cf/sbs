@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ScanBarcode,
   ShoppingCart,
@@ -18,9 +18,11 @@ import type {
   CartItem,
   DiscountCode,
   ItemVerifyResult,
+  ManagerBasketShowcase,
   PaymentMethod,
   Product,
   Receipt,
+  ScanMode,
   StoreSettings,
 } from './types/store';
 import {
@@ -31,8 +33,6 @@ import {
 import {
   formatNumberFa,
   formatToman,
-  generateReceiptId,
-  generateTrackingCode,
   playScanBeep,
 } from './utils/format';
 import { useAuth } from './context/AuthContext';
@@ -43,7 +43,6 @@ import {
   fetchStoreSettings,
   lookupPromoCode,
   saveProductToCloud,
-  saveReceiptToCloud,
 } from './services/storeDb';
 import ScannerPanel from './components/ScannerPanel';
 import CartPanel from './components/CartPanel';
@@ -54,15 +53,17 @@ import ItemVerificationModal from './components/ItemVerificationModal';
 import CatalogPanel from './components/CatalogPanel';
 import ReceiptsHistoryPanel from './components/ReceiptsHistoryPanel';
 import AdminPanel from './components/AdminPanel';
+import CuratedBasketsSection from './components/CuratedBasketsSection';
 import AuthModal from './components/AuthModal';
 import AuthGate from './components/AuthGate';
+import { fetchAiStoreVisuals, generateAiProductImage } from './services/aiStudio';
 import { STORE_HERO_IMAGE } from './utils/storeVisuals';
 
 const STORAGE_KEYS = {
   customProducts: 'scanpay_custom_products_v1',
-  receipts: 'scanpay_receipts_v1',
   cart: 'scanpay_cart_v1',
   sound: 'scanpay_sound_v1',
+  scanMode: 'scanpay_scan_mode_v1',
 };
 
 function readJson<T>(key: string, fallback: T): T {
@@ -77,7 +78,6 @@ function readJson<T>(key: string, fallback: T): T {
 export default function App() {
   const {
     user,
-    phoneUser,
     phoneSessionToken,
     isAuthenticated,
     authReady,
@@ -86,7 +86,7 @@ export default function App() {
     displayIdentity,
     walletBalance,
     signOutUser,
-    updateCloudWalletBalance,
+    syncLocalWalletBalance,
   } = useAuth();
 
   const [activeTab, setActiveTab] = useState<AppTab>('scanner');
@@ -98,13 +98,14 @@ export default function App() {
   const [cart, setCart] = useState<CartItem[]>(() =>
     readJson<CartItem[]>(STORAGE_KEYS.cart, [])
   );
-  const [localReceipts, setLocalReceipts] = useState<Receipt[]>(() =>
-    readJson<Receipt[]>(STORAGE_KEYS.receipts, [])
-  );
   const [cloudReceipts, setCloudReceipts] = useState<Receipt[]>([]);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() =>
     readJson<boolean>(STORAGE_KEYS.sound, true)
   );
+  const [scanMode, setScanMode] = useState<ScanMode>(() => {
+    const saved = readJson<string>(STORAGE_KEYS.scanMode, 'express');
+    return saved === 'verify' ? 'verify' : 'express';
+  });
   const [storeSettings, setStoreSettings] = useState<StoreSettings>({
     storeName: STORE_NAME,
     terminalId: TERMINAL_ID,
@@ -114,15 +115,20 @@ export default function App() {
   });
 
   const [appliedDiscount, setAppliedDiscount] = useState<DiscountCode | null>(null);
-  const [vatEnabled, setVatEnabled] = useState<boolean>(true);
   const [showPayment, setShowPayment] = useState<boolean>(false);
+  const checkoutRequestIdRef = useRef<string | null>(null);
   const [showAuthModal, setShowAuthModal] = useState<boolean>(false);
   const [authModalDefaultTab, setAuthModalDefaultTab] = useState<'phone' | 'google'>('phone');
   const [activeReceipt, setActiveReceipt] = useState<Receipt | null>(null);
   const [viewingHistoryReceipt, setViewingHistoryReceipt] = useState<Receipt | null>(null);
   const [unknownBarcode, setUnknownBarcode] = useState<string | null>(null);
   const [pendingVerification, setPendingVerification] = useState<Product | null>(null);
+  const [curatedBaskets, setCuratedBaskets] = useState<ManagerBasketShowcase[]>([]);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [lastRecognizedItem, setLastRecognizedItem] = useState<{
+    product: Product;
+    timestamp: number;
+  } | null>(null);
   const [lastScanFeedback, setLastScanFeedback] = useState<{
     barcode: string;
     name: string;
@@ -147,12 +153,20 @@ export default function App() {
       if (prods.length > 0) setCloudProducts(prods);
       if (settings) {
         setStoreSettings(settings);
-        setVatEnabled(settings.defaultVatEnabled);
       }
     } catch {
       // Keep local fallback catalog silently if offline or empty
     }
   }, [isAuthenticated]);
+
+  const refreshAiVisuals = useCallback(async () => {
+    const payload = await fetchAiStoreVisuals();
+    setCuratedBaskets(payload.baskets);
+  }, []);
+
+  useEffect(() => {
+    void refreshAiVisuals();
+  }, [refreshAiVisuals]);
 
   useEffect(() => {
     if (authReady && isAuthenticated) {
@@ -171,6 +185,7 @@ export default function App() {
       setShowAuthModal(false);
       setUnknownBarcode(null);
       setPendingVerification(null);
+      setLastRecognizedItem(null);
       setCart([]);
       setAppliedDiscount(null);
       setCloudReceipts([]);
@@ -234,15 +249,15 @@ export default function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEYS.receipts, JSON.stringify(localReceipts));
-    } catch { /* ignore */ }
-  }, [localReceipts]);
-
-  useEffect(() => {
-    try {
       localStorage.setItem(STORAGE_KEYS.sound, JSON.stringify(soundEnabled));
     } catch { /* ignore */ }
   }, [soundEnabled]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.scanMode, JSON.stringify(scanMode));
+    } catch { /* ignore */ }
+  }, [scanMode]);
 
   // Combine cloud catalog (source of truth) with local fallback if cloud not yet seeded
   const allProducts = useMemo(() => {
@@ -254,19 +269,11 @@ export default function App() {
     return [...customProducts, ...DEFAULT_PRODUCTS];
   }, [cloudProducts, customProducts]);
 
-  // Merge user's cloud receipts & local receipts without duplicates
-  const allReceipts = useMemo(() => {
-    const map = new Map<string, Receipt>();
-    localReceipts.forEach((r) => map.set(r.id, r));
-    cloudReceipts.forEach((r) => {
-      const existing = map.get(r.id);
-      map.set(r.id, {
-        ...r,
-        items: r.items.length > 0 ? r.items : (existing?.items ?? []),
-      });
-    });
-    return Array.from(map.values()).sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
-  }, [cloudReceipts, localReceipts]);
+  // Receipts sorted newest-first directly from Firestore
+  const allReceipts = useMemo(
+    () => [...cloudReceipts].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)),
+    [cloudReceipts]
+  );
 
   // Totals calculation
   const totalCount = useMemo(
@@ -283,9 +290,14 @@ export default function App() {
       ? Math.round((subtotal * appliedDiscount.value) / 100)
       : Math.min(appliedDiscount.value, subtotal);
   }, [appliedDiscount, subtotal]);
+  const vatEnabled = storeSettings.defaultVatEnabled;
   const taxableAmount = Math.max(0, subtotal - discountAmount);
   const vatAmount = vatEnabled ? Math.round((taxableAmount * storeSettings.vatPercent) / 100) : 0;
   const finalTotal = taxableAmount + vatAmount;
+
+  useEffect(() => {
+    checkoutRequestIdRef.current = null;
+  }, [cart, appliedDiscount?.code, vatEnabled]);
 
   useEffect(() => {
     if (appliedDiscount && subtotal < appliedDiscount.minTotal) {
@@ -293,19 +305,52 @@ export default function App() {
     }
   }, [appliedDiscount, subtotal]);
 
-  const addProductToCart = useCallback((product: Product) => {
+  const addProductToCart = useCallback((product: Product, qty = 1) => {
     setCart((prev) => {
       const existing = prev.find((i) => i.product.barcode === product.barcode);
       if (existing) {
         return prev.map((i) =>
           i.product.barcode === product.barcode
-            ? { ...i, quantity: i.quantity + 1 }
+            ? { ...i, quantity: i.quantity + qty }
             : i
         );
       }
-      return [{ product, quantity: 1 }, ...prev];
+      return [{ product, quantity: qty }, ...prev];
     });
   }, []);
+
+  const handleAddCuratedBasketToCart = useCallback(
+    (basket: ManagerBasketShowcase) => {
+      if (basket.items.length === 0) return;
+      setCart((prev) => {
+        const next = [...prev];
+        for (const basketItem of basket.items) {
+          const catalogProd = allProducts.find((p) => p.barcode === basketItem.barcode);
+          const product: Product = catalogProd ?? {
+            barcode: basketItem.barcode,
+            name: basketItem.name,
+            brand: basketItem.brand,
+            category: basketItem.category,
+            unit: basketItem.unit,
+            price: basketItem.price,
+          };
+          const idx = next.findIndex((c) => c.product.barcode === product.barcode);
+          if (idx >= 0) {
+            next[idx] = { ...next[idx], quantity: next[idx].quantity + basketItem.quantity };
+          } else {
+            next.unshift({ product, quantity: basketItem.quantity });
+          }
+        }
+        return next;
+      });
+      if (soundEnabled) playScanBeep(true);
+      if (typeof navigator !== 'undefined' && navigator.vibrate) {
+        navigator.vibrate([40, 30, 60]);
+      }
+      showTempNotice(`سبد «${basket.title}» با موفقیت به سبد خرید اضافه شد.`);
+    },
+    [allProducts, soundEnabled]
+  );
 
   const getVerifyAuthToken = useCallback(async (): Promise<string | null> => {
     if (phoneSessionToken) return phoneSessionToken;
@@ -319,9 +364,37 @@ export default function App() {
     return null;
   }, [phoneSessionToken, user]);
 
+  // Direct 1-tap item selection from Catalog, Quick Suggestions, or Curated Baskets — zero scan interruption
+  const handleQuickSelectProduct = useCallback(
+    (barcode: string) => {
+      const product = allProducts.find((p) => p.barcode === barcode);
+      if (!product) {
+        if (soundEnabled) playScanBeep(false);
+        showTempNotice('اطلاعات این کالا در کاتالوگ پیدا نشد.');
+        return;
+      }
+      addProductToCart(product);
+      if (soundEnabled) playScanBeep(true);
+      if (typeof navigator !== 'undefined' && navigator.vibrate) {
+        navigator.vibrate(35);
+      }
+      const now = Date.now();
+      setLastRecognizedItem({ product, timestamp: now });
+      setLastScanFeedback({
+        barcode: product.barcode,
+        name: product.name,
+        price: product.price,
+        found: true,
+        timestamp: now,
+      });
+      showTempNotice(`«${product.name}» سریع به سبد خرید اضافه شد.`);
+    },
+    [addProductToCart, allProducts, soundEnabled]
+  );
+
   const handleBarcodeDetected = useCallback(
     (barcode: string) => {
-      // Do not queue another scan while Step 2 object verification is open
+      // Do not queue another scan while camera verification modal is open
       if (pendingVerification) return;
 
       const product = allProducts.find((p) => p.barcode === barcode);
@@ -330,7 +403,23 @@ export default function App() {
         if (typeof navigator !== 'undefined' && navigator.vibrate) {
           navigator.vibrate(40);
         }
-        // Step 1 passed -> require Step 2 visual object detection before adding to cart
+        const now = Date.now();
+        setLastRecognizedItem({ product, timestamp: now });
+
+        if (scanMode === 'express') {
+          // Express Mode: Instant product recognition + direct cart addition without blocking modal
+          addProductToCart(product);
+          setLastScanFeedback({
+            barcode: product.barcode,
+            name: `${product.name} (تشخیص فوری)`,
+            price: product.price,
+            found: true,
+            timestamp: now,
+          });
+          return;
+        }
+
+        // Camera Anti-Fraud Mode: open auto-capturing 2-step verification modal
         setPendingVerification(product);
       } else {
         if (soundEnabled) playScanBeep(false);
@@ -345,7 +434,7 @@ export default function App() {
         }
       }
     },
-    [allProducts, isStaff, pendingVerification, soundEnabled]
+    [addProductToCart, allProducts, isStaff, pendingVerification, scanMode, soundEnabled]
   );
 
   const handleItemVerified = useCallback(
@@ -443,84 +532,93 @@ export default function App() {
     setAppliedDiscount(null);
   };
 
-  const handleConfirmPayment = async (details: {
-    method: PaymentMethod;
-    paymentLabel: string;
-    cardMasked?: string;
-    bankName?: string;
-    customerNote?: string;
-  }) => {
-    const newReceipt: Receipt = {
-      id: generateReceiptId(),
-      ownerId: user?.uid ?? phoneUser?.uid,
-      ownerEmail: user?.email ?? undefined,
-      ownerPhone: user?.phoneNumber ?? phoneUser?.phone ?? undefined,
-      trackingCode: generateTrackingCode(),
-      terminalId: storeSettings.terminalId,
-      createdAt: new Date().toISOString(),
-      items: cart,
-      subtotal,
-      discountCode: appliedDiscount?.code,
-      discountAmount,
-      vatEnabled,
-      vatAmount,
-      total: finalTotal,
-      paymentMethod: details.method,
-      paymentLabel: details.paymentLabel,
-      cardMasked: details.cardMasked,
-      bankName: details.bankName,
-      storeName: storeSettings.storeName,
-      customerNote: details.customerNote,
-      status: 'paid',
+  const handleConfirmPayment = async (paymentMethod: PaymentMethod): Promise<void> => {
+    const authToken = phoneSessionToken || (user ? await user.getIdToken() : null);
+    if (!authToken) {
+      throw new Error('نشست کاربری معتبر نیست. لطفاً دوباره وارد حساب کاربری خود شوید.');
+    }
+
+    if (!checkoutRequestIdRef.current) {
+      checkoutRequestIdRef.current =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? `req_${crypto.randomUUID().replace(/-/g, '')}`
+          : `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    }
+    const requestId = checkoutRequestIdRef.current;
+
+    const payload = {
+      requestId,
+      items: cart.map((item) => ({
+        barcode: item.product.barcode,
+        quantity: item.quantity,
+      })),
+      discountCode: appliedDiscount?.code ?? null,
+      paymentMethod,
     };
 
-    if (details.method === 'wallet') {
-      await updateCloudWalletBalance(Math.max(0, walletBalance - finalTotal));
+    const res = await fetch('/api/receipts', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
+      },
+      body: JSON.stringify(payload),
+    });
+
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+      receipt?: Receipt;
+      walletBalance?: number;
+    };
+
+    if (!res.ok || !data.ok || !data.receipt) {
+      throw new Error(data.error || 'ثبت تراکنش و صدور رسید ناموفق بود.');
     }
 
-    // Persist receipt atomically to Firestore (Google auth) or server-verified /api/receipts (Phone OTP)
-    if (user?.emailVerified) {
-      try {
-        await saveReceiptToCloud(newReceipt);
-        newReceipt.isCloudSynced = true;
-        void refreshUserReceipts();
-        showTempNotice('رسید دیجیتال با موفقیت در دیتابیس ابری ذخیره شد.');
-      } catch {
-        // Keep local copy so buyer never loses their receipt
-      }
-    } else if (phoneSessionToken) {
-      try {
-        const res = await fetch('/api/receipts', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${phoneSessionToken}`,
-          },
-          body: JSON.stringify(newReceipt),
-        });
-        if (res.ok) {
-          void refreshUserReceipts();
-          showTempNotice('رسید دیجیتال به حساب شماره موبایل شما اضافه شد.');
-        }
-      } catch {
-        // Keep local copy
-      }
+    const serverReceipt = data.receipt;
+    checkoutRequestIdRef.current = null;
+
+    if (typeof data.walletBalance === 'number') {
+      syncLocalWalletBalance(data.walletBalance);
+    } else if (paymentMethod === 'wallet') {
+      syncLocalWalletBalance(Math.max(0, walletBalance - serverReceipt.total));
     }
 
-    setLocalReceipts((prev) => [newReceipt, ...prev]);
+    setCloudReceipts((prev) => [
+      serverReceipt,
+      ...prev.filter((r) => r.id !== serverReceipt.id),
+    ]);
     setCart([]);
     setAppliedDiscount(null);
     setShowPayment(false);
-    setActiveReceipt(newReceipt);
+    setActiveReceipt(serverReceipt);
+    void refreshUserReceipts();
+    void refreshCloudCatalog();
+    showTempNotice('رسید دیجیتال با موفقیت در دیتابیس ثبت و موجودی انبار به‌روزرسانی شد.');
     if (soundEnabled) playScanBeep(true);
   };
 
   const handleOpenHistoryReceipt = async (receipt: Receipt) => {
     if (receipt.items.length === 0 && receipt.isCloudSynced) {
       try {
-        const items = await fetchReceiptItems(receipt.id);
-        setViewingHistoryReceipt({ ...receipt, items });
-        return;
+        if (user?.emailVerified) {
+          const items = await fetchReceiptItems(receipt.id);
+          setViewingHistoryReceipt({ ...receipt, items });
+          return;
+        }
+        if (phoneSessionToken) {
+          const res = await fetch(`/api/receipts/${encodeURIComponent(receipt.id)}/items`, {
+            headers: { Authorization: `Bearer ${phoneSessionToken}` },
+          });
+          if (res.ok) {
+            const data = (await res.json()) as { ok?: boolean; items?: CartItem[] };
+            if (data.ok && Array.isArray(data.items)) {
+              setViewingHistoryReceipt({ ...receipt, items: data.items });
+              return;
+            }
+          }
+        }
       } catch {
         // Fallback to showing summary receipt
       }
@@ -706,10 +804,15 @@ export default function App() {
               <div className="lg:col-span-7">
                 <ScannerPanel
                   onBarcodeDetected={handleBarcodeDetected}
+                  onQuickSelectProduct={handleQuickSelectProduct}
+                  scanMode={scanMode}
+                  onScanModeChange={setScanMode}
                   soundEnabled={soundEnabled}
                   onToggleSound={() => setSoundEnabled((s) => !s)}
                   sampleProducts={sampleProducts}
                   lastScanFeedback={lastScanFeedback}
+                  lastRecognizedItem={lastRecognizedItem}
+                  onRequestVisualVerify={(prod) => setPendingVerification(prod)}
                   isPaused={Boolean(pendingVerification)}
                 />
               </div>
@@ -724,11 +827,16 @@ export default function App() {
                   onLookupPromo={lookupPromoCode}
                   vatEnabled={vatEnabled}
                   vatPercent={storeSettings.vatPercent}
-                  onToggleVat={() => setVatEnabled((v) => !v)}
                   onProceedToCheckout={() => setShowPayment(true)}
                 />
               </div>
             </div>
+
+            <CuratedBasketsSection
+              baskets={curatedBaskets}
+              onAddBasketToCart={handleAddCuratedBasketToCart}
+              onAddSingleItem={handleQuickSelectProduct}
+            />
           </div>
         ) : activeTab === 'cart' ? (
           <CartPanel
@@ -741,7 +849,6 @@ export default function App() {
             onLookupPromo={lookupPromoCode}
             vatEnabled={vatEnabled}
             vatPercent={storeSettings.vatPercent}
-            onToggleVat={() => setVatEnabled((v) => !v)}
             onProceedToCheckout={() => setShowPayment(true)}
             onGoToScanner={() => handleTabChange('scanner')}
             isStandalone={true}
@@ -750,8 +857,8 @@ export default function App() {
           <CatalogPanel
             products={allProducts}
             canManage={isStaff}
-            onAddToCart={handleBarcodeDetected}
-            onAddProduct={async (prod) => {
+            onAddToCart={handleQuickSelectProduct}
+            onAddProduct={async (prod, autoAiImage) => {
               if (isStaff && user?.emailVerified) {
                 try {
                   await saveProductToCloud(
@@ -767,8 +874,29 @@ export default function App() {
                     },
                     false
                   );
+                  let aiNote = '';
+                  if (autoAiImage) {
+                    try {
+                      const idToken = await user.getIdToken();
+                      const aiRes = await generateAiProductImage({
+                        idToken,
+                        barcode: prod.barcode,
+                        name: prod.name,
+                        brand: prod.brand,
+                        category: prod.category,
+                        unit: prod.unit,
+                      });
+                      if (aiRes.ok) {
+                        aiNote = ' و تصویر محصول با هوش مصنوعی ساخته شد.';
+                      } else if (aiRes.error) {
+                        aiNote = ` (${aiRes.error})`;
+                      }
+                    } catch {
+                      // Non-blocking fallback
+                    }
+                  }
                   await refreshCloudCatalog();
-                  showTempNotice(`کالای «${prod.name}» در دیتابیس ابری ذخیره شد.`);
+                  showTempNotice(`کالای «${prod.name}» در دیتابیس ابری ذخیره شد${aiNote}`);
                   return;
                 } catch {
                   // Fallback to local
@@ -794,9 +922,10 @@ export default function App() {
             </div>
             <AdminPanel
               storeSettings={storeSettings}
+              curatedBaskets={curatedBaskets}
+              onBasketsUpdated={setCuratedBaskets}
               onSettingsUpdated={(s) => {
                 setStoreSettings(s);
-                setVatEnabled(s.defaultVatEnabled);
               }}
               onCatalogChanged={() => void refreshCloudCatalog()}
               onInspectReceipt={(r) => {
@@ -813,9 +942,6 @@ export default function App() {
           <ReceiptsHistoryPanel
             receipts={allReceipts}
             onSelectReceipt={(r) => void handleOpenHistoryReceipt(r)}
-            onDeleteReceipt={(id) =>
-              setLocalReceipts((prev) => prev.filter((r) => r.id !== id))
-            }
             onGoToScanner={() => handleTabChange('scanner')}
           />
         )}
@@ -862,7 +988,6 @@ export default function App() {
           total={finalTotal}
           itemCount={totalCount}
           walletBalance={walletBalance}
-          onTopUpWallet={(amount) => void updateCloudWalletBalance(walletBalance + amount)}
           onClose={() => setShowPayment(false)}
           onConfirmPayment={handleConfirmPayment}
         />
@@ -884,6 +1009,17 @@ export default function App() {
           getAuthToken={getVerifyAuthToken}
           onVerified={handleItemVerified}
           onRejected={handleItemRejected}
+          onQuickApprove={(prod) => {
+            addProductToCart(prod);
+            if (soundEnabled) playScanBeep(true);
+            setLastScanFeedback({
+              barcode: prod.barcode,
+              name: `${prod.name} (تأیید سریع کاتالوگ)`,
+              price: prod.price,
+              found: true,
+              timestamp: Date.now(),
+            });
+          }}
           onCancel={() => setPendingVerification(null)}
         />
       )}

@@ -2,7 +2,7 @@ import type { DiscountCode, Product, ProductCategory } from '../types/store';
 
 export const STORE_NAME = 'فروشگاه هوشمند اسکن‌پی';
 export const TERMINAL_ID = 'POS-4821';
-export const INITIAL_WALLET_BALANCE = 1_850_000;
+export const INITIAL_WALLET_BALANCE = 0;
 
 export const CATEGORIES: ProductCategory[] = [
   'لبنیات',

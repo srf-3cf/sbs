@@ -137,6 +137,12 @@
           "maxLength": 64,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
+        "requestId": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "ownerId": {
           "type": "string",
           "minLength": 1,
@@ -424,11 +430,11 @@
     },
     "/receipts/{receiptId}": {
       "schema": { "$ref": "#/entities/Receipt" },
-      "description": "Digital receipt ledger documents scoped strictly to owner or admin."
+      "description": "Digital receipt ledger documents created transactionally on the server; client create denied, reads scoped strictly to owner or admin."
     },
     "/receipts/{receiptId}/items/{itemId}": {
       "schema": { "$ref": "#/entities/ReceiptItem" },
-      "description": "Immutable receipt line items gated by parent receipt ownership."
+      "description": "Immutable receipt line items created on the server alongside the receipt; client create denied, reads gated by parent receipt ownership."
     },
     "/admins/{uid}": {
       "schema": { "$ref": "#/entities/RoleEntry" },
@@ -440,7 +446,7 @@
     },
     "/users/{userId}/private/{docId}": {
       "schema": { "$ref": "#/entities/UserPrivateInfo" },
-      "description": "Isolated PII and simulated wallet balance restricted strictly to owner or admin."
+      "description": "Isolated PII and server-only walletBalance (clients can read and initialize with 0, never modify); restricted strictly to owner or admin."
     },
     "/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },

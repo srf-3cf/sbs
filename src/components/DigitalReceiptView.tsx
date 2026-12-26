@@ -81,7 +81,10 @@ export default function DigitalReceiptView({
     handleCopy();
   };
 
-  const totalItemsQty = receipt.items.reduce((s, i) => s + i.quantity, 0);
+  const totalItemsQty =
+    receipt.items.length > 0
+      ? receipt.items.reduce((s, i) => s + i.quantity, 0)
+      : (receipt.itemCount ?? 0);
 
   return (
     <div className="max-w-xl mx-auto flex flex-col gap-5 pb-6 animate-fade-up">

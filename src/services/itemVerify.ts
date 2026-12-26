@@ -1,8 +1,8 @@
 import type { ItemVerifyResult, Product } from '../types/store';
 
-const MAX_IMAGE_DIM = 768;
-const JPEG_QUALITY = 0.82;
-const VERIFY_TIMEOUT_MS = 35_000;
+const MAX_IMAGE_DIM = 512;
+const JPEG_QUALITY = 0.74;
+const VERIFY_TIMEOUT_MS = 12_000;
 
 function drawScaledToJpeg(
   source: CanvasImageSource,
@@ -30,35 +30,11 @@ export function captureVideoElementFrame(video: HTMLVideoElement): string | null
   return drawScaledToJpeg(video, video.videoWidth, video.videoHeight);
 }
 
-export async function fileToOptimizedDataUrl(file: File): Promise<string> {
-  const objectUrl = URL.createObjectURL(file);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('خواندن فایل تصویر ناموفق بود.'));
-      el.src = objectUrl;
-    });
-    return drawScaledToJpeg(img, img.naturalWidth, img.naturalHeight);
-  } finally {
-    URL.revokeObjectURL(objectUrl);
-  }
-}
-
-export async function assetUrlToDataUrl(url: string): Promise<string> {
-  const res = await fetch(url);
-  if (!res.ok) {
-    throw new Error('بارگذاری تصویر نمونه کالا ناموفق بود.');
-  }
-  const blob = await res.blob();
-  const file = new File([blob], 'sample.jpg', { type: blob.type || 'image/jpeg' });
-  return fileToOptimizedDataUrl(file);
-}
-
 export interface VerifyItemResponse {
   ok: boolean;
   result?: ItemVerifyResult;
   error?: string;
+  unavailable?: boolean;
 }
 
 export async function verifyScannedItem(params: {
@@ -98,6 +74,7 @@ export async function verifyScannedItem(params: {
     if (!response.ok || !data.ok || !data.result) {
       return {
         ok: false,
+        unavailable: response.status === 503 || response.status === 429 || response.status === 403,
         error: data.error || 'تطبیق تصویری کالا با خطا مواجه شد. دوباره تلاش کنید.',
       };
     }
@@ -107,11 +84,13 @@ export async function verifyScannedItem(params: {
     if (err instanceof DOMException && err.name === 'AbortError') {
       return {
         ok: false,
-        error: 'پاسخ سرویس تشخیص تصویر طولانی شد. لطفاً دوباره امتحان کنید.',
+        unavailable: true,
+        error: 'پاسخ سرویس تشخیص تصویر طولانی شد. می‌توانید کالا را سریع از کاتالوگ اضافه کنید.',
       };
     }
     return {
       ok: false,
+      unavailable: true,
       error: 'ارتباط با سرور تشخیص تصویر برقرار نشد. اینترنت را بررسی کنید.',
     };
   } finally {

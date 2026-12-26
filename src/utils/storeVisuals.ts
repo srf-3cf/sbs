@@ -77,6 +77,31 @@ export const CATEGORY_VISUALS: Record<
   },
 };
 
+let dynamicProductImages: Record<string, string> = {};
+const visualListeners = new Set<() => void>();
+
+export function setDynamicProductImages(map: Record<string, string>): void {
+  dynamicProductImages = { ...map };
+  visualListeners.forEach((cb) => cb());
+}
+
+export function mergeDynamicProductImage(barcode: string, imageUrl: string): void {
+  if (!barcode || !imageUrl) return;
+  dynamicProductImages = { ...dynamicProductImages, [barcode]: imageUrl };
+  visualListeners.forEach((cb) => cb());
+}
+
+export function getDynamicProductImages(): Record<string, string> {
+  return dynamicProductImages;
+}
+
+export function subscribeStoreVisuals(cb: () => void): () => void {
+  visualListeners.add(cb);
+  return () => {
+    visualListeners.delete(cb);
+  };
+}
+
 export function getCategoryVisual(category: ProductCategory) {
   return CATEGORY_VISUALS[category] ?? CATEGORY_VISUALS['سایر'];
 }
@@ -88,11 +113,21 @@ export function getProductVisual(
 ) {
   const base = getCategoryVisual(category);
 
+  if (barcode && dynamicProductImages[barcode]) {
+    return {
+      ...base,
+      image: dynamicProductImages[barcode],
+      isDedicated: true,
+      isAiGenerated: true,
+    };
+  }
+
   if (barcode && PRODUCT_IMAGES_BY_BARCODE[barcode]) {
     return {
       ...base,
       image: PRODUCT_IMAGES_BY_BARCODE[barcode],
       isDedicated: true,
+      isAiGenerated: false,
     };
   }
 
@@ -106,6 +141,7 @@ export function getProductVisual(
         ...base,
         image: matched.image,
         isDedicated: true,
+        isAiGenerated: false,
       };
     }
   }
@@ -113,5 +149,6 @@ export function getProductVisual(
   return {
     ...base,
     isDedicated: false,
+    isAiGenerated: false,
   };
 }

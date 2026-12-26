@@ -13,15 +13,18 @@ import {
   signOut,
   type User,
 } from 'firebase/auth';
-import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
+import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
 import {
+  activateFirestoreRestBridge,
   auth,
   BOOTSTRAPPED_ADMIN_EMAIL,
   db,
+  ensureFirestoreTransportReady,
   googleProvider,
-  handleFirestoreError,
-  OperationType,
+  isTransientFirestoreTransportError,
+  shouldUseFirestoreRestBridge,
 } from '../lib/firebase';
+import { REST_SERVER_TIMESTAMP, restCommitWrites, restGetDoc } from '../services/firestoreRest';
 import type { UserRole } from '../types/store';
 import { INITIAL_WALLET_BALANCE } from '../data/products';
 import { toEnglishDigits } from '../utils/format';
@@ -61,7 +64,7 @@ interface AuthContextValue {
   verifyPhoneOtp: (codeRaw: string) => Promise<AuthActionResult>;
   resetPhoneOtp: () => void;
   signOutUser: () => Promise<void>;
-  updateCloudWalletBalance: (newBalance: number) => Promise<void>;
+  syncLocalWalletBalance: (newBalance: number) => void;
   refreshRole: () => Promise<void>;
 }
 
@@ -118,21 +121,37 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (currentUser.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()) {
       return 'admin';
     }
+
+    const readRolesViaRest = async (): Promise<UserRole> => {
+      const adminDoc = await restGetDoc(`admins/${currentUser.uid}`);
+      if (adminDoc.exists) return 'admin';
+      const staffDoc = await restGetDoc(`staff/${currentUser.uid}`);
+      if (staffDoc.exists) return 'staff';
+      return 'customer';
+    };
+
     try {
+      await ensureFirestoreTransportReady();
+      if (shouldUseFirestoreRestBridge()) {
+        return await readRolesViaRest();
+      }
       const adminSnap = await getDoc(doc(db, 'admins', currentUser.uid));
       if (adminSnap.exists()) return 'admin';
       const staffSnap = await getDoc(doc(db, 'staff', currentUser.uid));
       if (staffSnap.exists()) return 'staff';
       return 'customer';
-    } catch {
+    } catch (error) {
+      if (isTransientFirestoreTransportError(error)) {
+        activateFirestoreRestBridge();
+        try {
+          return await readRolesViaRest();
+        } catch {
+          return 'customer';
+        }
+      }
       return 'customer';
     }
   }, []);
-
-  const isTransientOfflineError = (error: unknown): boolean => {
-    const msg = error instanceof Error ? error.message : String(error);
-    return /the client is offline|unavailable|network-request-failed|failed to fetch/i.test(msg);
-  };
 
   const syncPrivateProfile = useCallback(async (currentUser: User, isRetry = false) => {
     if (!currentUser.emailVerified) return;
@@ -140,7 +159,35 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       pendingProfileSyncUserRef.current = currentUser;
       return;
     }
+
+    const profilePath = `users/${currentUser.uid}/private/info`;
+    const syncViaRest = async () => {
+      const snap = await restGetDoc(profilePath);
+      pendingProfileSyncUserRef.current = null;
+      if (snap.exists && snap.data) {
+        if (typeof snap.data.walletBalance === 'number') {
+          setWalletBalance(snap.data.walletBalance);
+        }
+      } else {
+        const payload: Record<string, unknown> = {
+          userId: currentUser.uid,
+          displayName: (currentUser.displayName || 'کاربر اسکن‌پی').slice(0, 80),
+          walletBalance: INITIAL_WALLET_BALANCE,
+          updatedAt: REST_SERVER_TIMESTAMP,
+        };
+        if (currentUser.email) payload.email = currentUser.email.slice(0, 120);
+        await restCommitWrites([{ type: 'set', path: profilePath, data: payload }]);
+        setWalletBalance(INITIAL_WALLET_BALANCE);
+      }
+    };
+
     try {
+      await ensureFirestoreTransportReady();
+      if (shouldUseFirestoreRestBridge()) {
+        await syncViaRest();
+        return;
+      }
+
       const ref = doc(db, 'users', currentUser.uid, 'private', 'info');
       const snap = await getDoc(ref);
       pendingProfileSyncUserRef.current = null;
@@ -161,23 +208,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setWalletBalance(INITIAL_WALLET_BALANCE);
       }
     } catch (error) {
-      if (isTransientOfflineError(error)) {
-        pendingProfileSyncUserRef.current = currentUser;
-        if (!isRetry) {
-          console.warn(
-            'Private profile sync deferred while Firestore is unreachable; will retry when online.'
-          );
-          if (profileRetryTimerRef.current !== null) {
-            window.clearTimeout(profileRetryTimerRef.current);
-          }
-          profileRetryTimerRef.current = window.setTimeout(() => {
-            profileRetryTimerRef.current = null;
-            if (pendingProfileSyncUserRef.current && auth.currentUser?.uid === currentUser.uid) {
-              void syncPrivateProfile(currentUser, true);
+      if (isTransientFirestoreTransportError(error)) {
+        activateFirestoreRestBridge();
+        try {
+          await syncViaRest();
+          return;
+        } catch {
+          pendingProfileSyncUserRef.current = currentUser;
+          if (!isRetry) {
+            console.warn(
+              'Private profile sync deferred while Firestore is unreachable; will retry when online.'
+            );
+            if (profileRetryTimerRef.current !== null) {
+              window.clearTimeout(profileRetryTimerRef.current);
             }
-          }, 15_000);
+            profileRetryTimerRef.current = window.setTimeout(() => {
+              profileRetryTimerRef.current = null;
+              if (pendingProfileSyncUserRef.current && auth.currentUser?.uid === currentUser.uid) {
+                void syncPrivateProfile(currentUser, true);
+              }
+            }, 15_000);
+          }
+          return;
         }
-        return;
       }
       console.error('Private profile sync skipped:', error instanceof Error ? error.message : String(error));
     }
@@ -330,6 +383,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setPendingPhone(null);
       setPreviewOtpCode(null);
       setOtpMode(null);
+      setWalletBalance(0);
+      try {
+        const meRes = await fetch('/api/auth/me', {
+          headers: { Authorization: `Bearer ${data.token}` },
+        });
+        if (meRes.ok) {
+          const meData = (await meRes.json()) as {
+            ok?: boolean;
+            user?: { walletBalance?: number };
+          };
+          if (meData.ok && typeof meData.user?.walletBalance === 'number') {
+            setWalletBalance(meData.user.walletBalance);
+          }
+        }
+      } catch {
+        // Keep default 0
+      }
       return { ok: true };
     } catch {
       const errText = 'تأیید کد با خطا مواجه شد. لطفاً دوباره تلاش کنید.';
@@ -363,20 +433,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setWalletBalance(INITIAL_WALLET_BALANCE);
   };
 
-  const updateCloudWalletBalance = async (newBalance: number) => {
+  const syncLocalWalletBalance = useCallback((newBalance: number) => {
     const clamped = Math.max(0, Math.min(100_000_000, Math.round(newBalance)));
     setWalletBalance(clamped);
-    if (!user || !user.emailVerified) return;
-    const path = `users/${user.uid}/private/info`;
-    try {
-      await updateDoc(doc(db, 'users', user.uid, 'private', 'info'), {
-        walletBalance: clamped,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, path);
-    }
-  };
+  }, []);
 
   const isAdmin = role === 'admin' || isBootstrappedAdmin;
   const isStaff = isAdmin || role === 'staff';
@@ -408,7 +468,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         verifyPhoneOtp,
         resetPhoneOtp,
         signOutUser,
-        updateCloudWalletBalance,
+        syncLocalWalletBalance,
         refreshRole,
       }}
     >

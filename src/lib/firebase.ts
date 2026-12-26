@@ -1,17 +1,26 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
-import { doc, getDocFromServer, initializeFirestore } from 'firebase/firestore';
+import {
+  disableNetwork,
+  doc,
+  enableNetwork,
+  getDocFromServer,
+  initializeFirestore,
+  setLogLevel,
+} from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const BOOTSTRAPPED_ADMIN_EMAIL = 'rexofficial545@gmail.com';
+export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
+export const FIRESTORE_DATABASE_ID = firebaseConfig.firestoreDatabaseId;
 
 const app = initializeApp(firebaseConfig);
 // Pass explicit firestoreDatabaseId from firebase-applet-config.json.
-// Auto-detect long-polling so healthy networks stay fast and proxied/restricted networks fall back smoothly.
+// Force XHR long-polling so proxied/restricted networks avoid WebChannel stream stalls.
 export const db = initializeFirestore(
   app,
   {
-    experimentalAutoDetectLongPolling: true,
+    experimentalForceLongPolling: true,
     ignoreUndefinedProperties: true,
   },
   firebaseConfig.firestoreDatabaseId
@@ -72,37 +81,102 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-async function testConnection(): Promise<void> {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return;
-  }
-  try {
-    await getDocFromServer(doc(db, 'storeSettings', 'general'));
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    if (msg.includes('the client is offline') || msg.includes('unavailable')) {
-      // Cross-check with direct HTTPS REST read so transient WebChannel/proxy stalls
-      // don't surface a misleading "invalid configuration" error.
-      const restUrl =
-        `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}` +
-        `/databases/${encodeURIComponent(firebaseConfig.firestoreDatabaseId)}` +
-        `/documents/storeSettings/general?key=${encodeURIComponent(firebaseConfig.apiKey)}`;
-      try {
-        const res = await fetch(restUrl, { method: 'GET' });
-        if (res.ok || res.status === 403 || res.status === 404) {
-          console.warn(
-            'Firestore live channel is slow on this network; retrying in background.'
-          );
-          return;
-        }
-        console.error('Please check your Firebase configuration.');
-      } catch {
-        console.warn(
-          'Cloud Firestore is temporarily unreachable from this network; running with local fallback.'
-        );
-      }
-    }
+export function isTransientFirestoreTransportError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return /the client is offline|unavailable|deadline-exceeded|network-request-failed|failed to fetch|backend didn't respond/i.test(
+    msg
+  );
+}
+
+let useRestBridge = false;
+let transportReadyPromise: Promise<void> | null = null;
+
+export function shouldUseFirestoreRestBridge(): boolean {
+  return useRestBridge;
+}
+
+export function activateFirestoreRestBridge(): void {
+  if (!useRestBridge) {
+    useRestBridge = true;
+    // Silence internal OnlineStateTracker 10s warning and halt pending WebChannel retries
+    setLogLevel('silent');
+    void disableNetwork(db).catch(() => {});
   }
 }
 
-void testConnection();
+async function testConnection(): Promise<void> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    activateFirestoreRestBridge();
+    return;
+  }
+
+  // Phase 1: Quick direct REST check (3s) so blocked networks never wait 10s on WebChannel
+  const restUrl =
+    `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}` +
+    `/databases/${encodeURIComponent(firebaseConfig.firestoreDatabaseId)}` +
+    `/documents/storeSettings/general?key=${encodeURIComponent(firebaseConfig.apiKey)}`;
+
+  try {
+    const preflight = await fetch(restUrl, {
+      method: 'GET',
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!preflight.ok && preflight.status !== 403 && preflight.status !== 404) {
+      activateFirestoreRestBridge();
+      return;
+    }
+  } catch {
+    activateFirestoreRestBridge();
+    return;
+  }
+
+  // Phase 2: Race SDK getDocFromServer against a 4s guard BEFORE Firestore's 10s offline error timer
+  let timedOut = false;
+  let timerId: number | null = null;
+  try {
+    await Promise.race([
+      getDocFromServer(doc(db, 'storeSettings', 'general')),
+      new Promise<never>((_, reject) => {
+        timerId = window.setTimeout(() => {
+          timedOut = true;
+          reject(new Error('WEBCHANNEL_TIMEOUT'));
+        }, 4000);
+      }),
+    ]);
+    if (timerId !== null) window.clearTimeout(timerId);
+    useRestBridge = false;
+    setLogLevel('error');
+  } catch (error) {
+    if (timerId !== null) window.clearTimeout(timerId);
+    if (timedOut || isTransientFirestoreTransportError(error)) {
+      activateFirestoreRestBridge();
+      return;
+    }
+    const msg = error instanceof Error ? error.message : String(error);
+    if (msg.includes('permission-denied')) {
+      useRestBridge = false;
+      return;
+    }
+    activateFirestoreRestBridge();
+  }
+}
+
+export function ensureFirestoreTransportReady(): Promise<void> {
+  if (!transportReadyPromise) {
+    transportReadyPromise = testConnection();
+  }
+  return transportReadyPromise;
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('online', () => {
+    if (!useRestBridge) return;
+    void enableNetwork(db)
+      .then(() => {
+        transportReadyPromise = testConnection();
+      })
+      .catch(() => {});
+  });
+}
+
+void ensureFirestoreTransportReady();

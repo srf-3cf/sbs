@@ -1,24 +1,19 @@
-import { useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Camera,
   CheckCircle2,
   ShieldAlert,
   ShieldCheck,
-  Upload,
   X,
   RotateCcw,
   AlertTriangle,
   ScanSearch,
-  Sparkles,
   Loader2,
 } from 'lucide-react';
 import type { ItemVerifyResult, Product } from '../types/store';
 import { formatNumberFa, formatToman } from '../utils/format';
-import { getProductVisual } from '../utils/storeVisuals';
 import {
-  assetUrlToDataUrl,
   captureVideoElementFrame,
-  fileToOptimizedDataUrl,
   verifyScannedItem,
 } from '../services/itemVerify';
 import CategoryThumb from './CategoryThumb';
@@ -28,6 +23,7 @@ interface ItemVerificationModalProps {
   getAuthToken: () => Promise<string | null>;
   onVerified: (product: Product, result: ItemVerifyResult) => void;
   onRejected: (product: Product, result: ItemVerifyResult) => void;
+  onQuickApprove?: (product: Product) => void;
   onCancel: () => void;
 }
 
@@ -36,11 +32,12 @@ export default function ItemVerificationModal({
   getAuthToken,
   onVerified,
   onRejected,
+  onQuickApprove,
   onCancel,
 }: ItemVerificationModalProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const ownedStreamRef = useRef<MediaStream | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const autoCapturedRef = useRef(false);
 
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraLoading, setCameraLoading] = useState(false);
@@ -49,8 +46,7 @@ export default function ItemVerificationModal({
   const [analyzing, setAnalyzing] = useState(false);
   const [result, setResult] = useState<ItemVerifyResult | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
-  const productVisual = getProductVisual(product.category, product.barcode, product.name);
+  const [serviceUnavailable, setServiceUnavailable] = useState(false);
 
   const stopOwnedStream = () => {
     if (ownedStreamRef.current) {
@@ -63,20 +59,43 @@ export default function ItemVerificationModal({
     setCameraActive(false);
   };
 
-  // Reuse active #scanpay-reader video stream when available so no double prompt occurs
+  // Reuse active #scanpay-reader video stream when available and auto-capture immediately for speed
   useEffect(() => {
     const existingReaderVideo = document.querySelector<HTMLVideoElement>('#scanpay-reader video');
     const existingStream = existingReaderVideo?.srcObject as MediaStream | null;
+    let autoTimer: number | null = null;
     if (existingStream && existingStream.active && videoRef.current) {
       videoRef.current.srcObject = existingStream;
       videoRef.current.play().catch(() => {});
       setCameraActive(true);
+      if (!autoCapturedRef.current) {
+        autoCapturedRef.current = true;
+        autoTimer = window.setTimeout(() => {
+          if (videoRef.current) {
+            const frame = captureVideoElementFrame(videoRef.current);
+            if (frame) {
+              void runVerification(frame);
+            }
+          }
+        }, 350);
+      }
     }
 
     return () => {
+      if (autoTimer !== null) window.clearTimeout(autoTimer);
       stopOwnedStream();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Auto-close modal quickly once verified so customer can immediately scan next item
+  useEffect(() => {
+    if (!result?.matched) return;
+    const closeTimer = window.setTimeout(() => {
+      onCancel();
+    }, 950);
+    return () => window.clearTimeout(closeTimer);
+  }, [result?.matched, onCancel]);
 
   // Re-attach stream if returning from a snapshot retry
   useEffect(() => {
@@ -97,7 +116,7 @@ export default function ItemVerificationModal({
     setCameraLoading(true);
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        setCameraHint('مرورگر از دسترسی مستقیم به دوربین پشتیبانی نمی‌کند. از آپلود عکس کالا استفاده کنید.');
+        setCameraHint('مرورگر از دسترسی مستقیم به دوربین پشتیبانی نمی‌کند. امکان ارسال عکس از گالری جهت پیشگیری از تقلب غیرفعال است.');
         return;
       }
       let stream: MediaStream;
@@ -120,7 +139,7 @@ export default function ItemVerificationModal({
       }
       setCameraActive(true);
     } catch {
-      setCameraHint('دسترسی به دوربین در دسترس نیست. می‌توانید عکس کالا را بارگذاری کنید یا از تصویر نمونه واقعی تست بگیرید.');
+      setCameraHint('دسترسی به دوربین در دسترس نیست. لطفاً مجوز دوربین زنده را فعال کنید.');
     } finally {
       setCameraLoading(false);
     }
@@ -130,6 +149,7 @@ export default function ItemVerificationModal({
     setCapturedImage(dataUrl);
     setResult(null);
     setErrorMsg(null);
+    setServiceUnavailable(false);
     setAnalyzing(true);
 
     try {
@@ -145,6 +165,7 @@ export default function ItemVerificationModal({
         authToken: token,
       });
       if (!res.ok || !res.result) {
+        setServiceUnavailable(Boolean(res.unavailable));
         setErrorMsg(res.error || 'بررسی تصویری ناموفق بود.');
         return;
       }
@@ -155,6 +176,7 @@ export default function ItemVerificationModal({
         onRejected(product, res.result);
       }
     } catch {
+      setServiceUnavailable(true);
       setErrorMsg('خطا در ارتباط با سرور تطبیق تصویر.');
     } finally {
       setAnalyzing(false);
@@ -169,29 +191,6 @@ export default function ItemVerificationModal({
       return;
     }
     await runVerification(frame);
-  };
-
-  const handleFileSelected = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    setErrorMsg(null);
-    try {
-      const dataUrl = await fileToOptimizedDataUrl(file);
-      await runVerification(dataUrl);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'خواندن تصویر ناموفق بود.');
-    }
-  };
-
-  const handleTestWithSamplePhoto = async () => {
-    setErrorMsg(null);
-    try {
-      const dataUrl = await assetUrlToDataUrl(productVisual.image);
-      await runVerification(dataUrl);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'بارگذاری تصویر نمونه ناموفق بود.');
-    }
   };
 
   const handleRetry = () => {
@@ -342,10 +341,10 @@ export default function ItemVerificationModal({
                 </div>
                 <div className="max-w-xs">
                   <p className="text-white text-sm font-bold">
-                    خودِ کالا را مقابل دوربین یا در تصویر نشان دهید
+                    خودِ کالا را مقابل دوربین زنده قرار دهید
                   </p>
                   <p className="text-white/75 text-xs mt-1 leading-relaxed">
-                    هوش مصنوعی تصویر جنس را با بارکد اسکن‌شده تطبیق می‌دهد تا از تعویض بارکد و تقلب جلوگیری شود.
+                    برای جلوگیری از تقلب، تأیید فقط با دوربین زنده انجام می‌شود و هوش مصنوعی تصویر لحظه‌ای جنس را با بارکد تطبیق می‌دهد.
                   </p>
                 </div>
                 {cameraHint && (
@@ -426,11 +425,26 @@ export default function ItemVerificationModal({
             )}
           </div>
 
-          {/* Error Banner */}
+          {/* Error Banner + Quick Catalog Fallback */}
           {errorMsg && (
-            <div className="flex items-start gap-2.5 text-xs sm:text-sm text-[#B91C1C] bg-red-50 border border-red-200 rounded-xl px-3.5 py-3">
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>{errorMsg}</span>
+            <div className="space-y-2.5 text-xs sm:text-sm text-[#B91C1C] bg-red-50 border border-red-200 rounded-xl px-3.5 py-3">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{errorMsg}</span>
+              </div>
+              {onQuickApprove && (serviceUnavailable || errorMsg) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onQuickApprove(product);
+                    onCancel();
+                  }}
+                  className="btn-store-primary w-full min-h-[42px] rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>افزودن فوری کالا از روی بارکد (بدون انتظار API)</span>
+                </button>
+              )}
             </div>
           )}
 
@@ -476,15 +490,7 @@ export default function ItemVerificationModal({
             </div>
           )}
 
-          {/* Action Buttons */}
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/*"
-            className="hidden"
-            onChange={handleFileSelected}
-          />
-
+          {/* Action Buttons (Live Camera Only) */}
           {result?.matched ? (
             <div className="flex gap-2.5">
               <button
@@ -499,38 +505,28 @@ export default function ItemVerificationModal({
           ) : (
             <div className="flex flex-col gap-2.5">
               {!capturedImage ? (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
                   {cameraActive ? (
                     <button
                       type="button"
                       onClick={handleCapturePhoto}
                       disabled={analyzing}
-                      className="btn-store-primary min-h-[48px] px-4 rounded-xl text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
+                      className="btn-store-primary w-full min-h-[48px] px-4 rounded-xl text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
                     >
                       <Camera className="w-4 h-4" />
-                      <span>ثبت عکس و بررسی ضدتقلب</span>
+                      <span>ثبت فریم زنده و بررسی ضدتقلب</span>
                     </button>
                   ) : (
                     <button
                       type="button"
                       onClick={startLocalCamera}
                       disabled={cameraLoading || analyzing}
-                      className="btn-store-primary min-h-[48px] px-4 rounded-xl text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
+                      className="btn-store-primary w-full min-h-[48px] px-4 rounded-xl text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
                     >
                       <Camera className="w-4 h-4" />
-                      <span>{cameraLoading ? 'در حال اتصال...' : 'فعال‌سازی دوربین'}</span>
+                      <span>{cameraLoading ? 'در حال اتصال...' : 'فعال‌سازی دوربین زنده'}</span>
                     </button>
                   )}
-
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    disabled={analyzing}
-                    className="min-h-[48px] px-4 rounded-xl bg-white border border-[#E6DFD3] hover:border-[#0B5D47] text-[#14211C] text-sm font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
-                  >
-                    <Upload className="w-4 h-4" />
-                    <span>آپلود عکس کالا</span>
-                  </button>
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -541,7 +537,7 @@ export default function ItemVerificationModal({
                     className="btn-store-primary min-h-[48px] px-4 rounded-xl text-sm font-bold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                   >
                     <RotateCcw className="w-4 h-4" />
-                    <span>بررسی مجدد با تصویر جدید</span>
+                    <span>ثبت مجدد با دوربین زنده</span>
                   </button>
                   <button
                     type="button"
@@ -556,15 +552,22 @@ export default function ItemVerificationModal({
 
               {!capturedImage && (
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={handleTestWithSamplePhoto}
-                    disabled={analyzing}
-                    className="text-xs font-semibold text-[#0B5D47] hover:underline inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>تست با تصویر واقعی نمونه کالا</span>
-                  </button>
+                  {onQuickApprove ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onQuickApprove(product);
+                        onCancel();
+                      }}
+                      disabled={analyzing}
+                      className="text-xs font-semibold text-[#0B5D47] hover:underline inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>افزودن فوری از روی بارکد</span>
+                    </button>
+                  ) : (
+                    <span className="text-[11px] text-[#5B645E]">تأیید فقط از طریق دوربین زنده</span>
+                  )}
                   <button
                     type="button"
                     onClick={onCancel}

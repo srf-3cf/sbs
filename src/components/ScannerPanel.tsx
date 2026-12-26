@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useCallback, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useRef, useState, useCallback, type FormEvent } from 'react';
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import {
   Camera,
@@ -8,18 +8,23 @@ import {
   FlashlightOff,
   Volume2,
   VolumeX,
-  Upload,
   Keyboard,
   CheckCircle2,
   AlertCircle,
   Plus,
+  Zap,
+  ShieldCheck,
+  ScanSearch,
 } from 'lucide-react';
-import type { Product } from '../types/store';
+import type { Product, ScanMode } from '../types/store';
 import { formatToman, toEnglishDigits } from '../utils/format';
 import CategoryThumb from './CategoryThumb';
 
 interface ScannerPanelProps {
   onBarcodeDetected: (barcode: string) => void;
+  onQuickSelectProduct: (barcode: string) => void;
+  scanMode: ScanMode;
+  onScanModeChange: (mode: ScanMode) => void;
   soundEnabled: boolean;
   onToggleSound: () => void;
   sampleProducts: Product[];
@@ -30,6 +35,11 @@ interface ScannerPanelProps {
     found: boolean;
     timestamp: number;
   } | null;
+  lastRecognizedItem?: {
+    product: Product;
+    timestamp: number;
+  } | null;
+  onRequestVisualVerify?: (product: Product) => void;
   isPaused?: boolean;
 }
 
@@ -102,16 +112,20 @@ function mapVideoRectToContainer(
 
 export default function ScannerPanel({
   onBarcodeDetected,
+  onQuickSelectProduct,
+  scanMode,
+  onScanModeChange,
   soundEnabled,
   onToggleSound,
   sampleProducts,
   lastScanFeedback,
+  lastRecognizedItem,
+  onRequestVisualVerify,
   isPaused = false,
 }: ScannerPanelProps) {
   const scannerRef = useRef<Html5Qrcode | null>(null);
   const viewfinderRef = useRef<HTMLDivElement | null>(null);
   const lastCodeRef = useRef<{ code: string; time: number }>({ code: '', time: 0 });
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const onDetectedRef = useRef(onBarcodeDetected);
   const isPausedRef = useRef(isPaused);
   onDetectedRef.current = onBarcodeDetected;
@@ -124,7 +138,6 @@ export default function ScannerPanel({
   const [torchOn, setTorchOn] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [manualCode, setManualCode] = useState('');
-  const [fileError, setFileError] = useState<string | null>(null);
   const [scanBoxSize, setScanBoxSize] = useState<{ width: number; height: number }>({
     width: 320,
     height: 156,
@@ -192,8 +205,8 @@ export default function ScannerPanel({
     const cleaned = toEnglishDigits(decodedText).trim();
     if (!cleaned) return;
     const now = Date.now();
-    // 1.8s debounce for identical barcode so continuous framing doesn't spam cart
-    if (cleaned === lastCodeRef.current.code && now - lastCodeRef.current.time < 1800) {
+    // 1.0s debounce for identical barcode so consecutive fast scans feel snappy without accidental duplicates
+    if (cleaned === lastCodeRef.current.code && now - lastCodeRef.current.time < 1000) {
       return;
     }
     lastCodeRef.current = { code: cleaned, time: now };
@@ -204,14 +217,13 @@ export default function ScannerPanel({
   const startScanner = useCallback(
     async (mode: 'environment' | 'user' = facingMode) => {
       setCameraError(null);
-      setFileError(null);
       setIsStarting(true);
 
       try {
         await stopScanner();
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
           setCameraError(
-            'مرورگر شما از دسترسی مستقیم به دوربین پشتیبانی نمی‌کند. می‌توانید بارکد را دستی وارد یا تصویر آن را بارگذاری کنید.'
+            'مرورگر شما از دسترسی مستقیم به دوربین پشتیبانی نمی‌کند. می‌توانید بارکد را به صورت دستی وارد کنید.'
           );
           setIsStarting(false);
           return;
@@ -226,10 +238,14 @@ export default function ScannerPanel({
         });
         scannerRef.current = scanner;
 
-        // Scan the full video frame so barcodes read reliably anywhere in view;
-        // our custom viewfinder box + live tracking overlay guides placement accurately.
+        // High-FPS scanning with crisp 720p stream so barcodes lock in fast
         const scanConfig = {
-          fps: 15,
+          fps: 24,
+          videoConstraints: {
+            facingMode: mode,
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
         };
 
         try {
@@ -257,7 +273,7 @@ export default function ScannerPanel({
               : cameras.find((c) => /front|user|face/i.test(c.label)) ?? cameras[0];
           await scanner.start(
             preferred.id,
-            scanConfig,
+            { fps: 24 },
             (decodedText) => handleDecoded(decodedText),
             () => {
               // Frame without barcode — silent
@@ -278,15 +294,15 @@ export default function ScannerPanel({
         const msg = err instanceof Error ? err.message : String(err);
         if (/permission|denied|notallowed/i.test(msg)) {
           setCameraError(
-            'دسترسی به دوربین داده نشد. لطفاً مجوز دوربین را در مرورگر فعال کنید یا از ورود دستی / آپلود تصویر استفاده کنید.'
+            'دسترسی به دوربین داده نشد. لطفاً مجوز دوربین را در مرورگر فعال کنید یا بارکد را به صورت دستی وارد کنید.'
           );
         } else if (/notfound|device/i.test(msg)) {
           setCameraError(
-            'دوربینی روی این دستگاه شناسایی نشد. از بارگذاری تصویر بارکد، ورود دستی یا انتخاب کالاهای نمونه استفاده کنید.'
+            'دوربینی روی این دستگاه شناسایی نشد. از ورود دستی بارکد یا انتخاب کالاهای زیر استفاده کنید.'
           );
         } else {
           setCameraError(
-            'راه‌اندازی دوربین با خطا مواجه شد. می‌توانید بارکد را به صورت دستی وارد یا از کالاهای نمونه زیر اسکن کنید.'
+            'راه‌اندازی دوربین با خطا مواجه شد. می‌توانید بارکد را به صورت دستی وارد یا از کالاهای زیر انتخاب کنید.'
           );
         }
         scannerRef.current = null;
@@ -345,11 +361,11 @@ export default function ScannerPanel({
         }
       }
       if (!cancelled) {
-        timerId = window.setTimeout(tick, 180);
+        timerId = window.setTimeout(tick, 85);
       }
     };
 
-    timerId = window.setTimeout(tick, 220);
+    timerId = window.setTimeout(tick, 100);
     return () => {
       cancelled = true;
       if (timerId !== null) window.clearTimeout(timerId);
@@ -395,64 +411,6 @@ export default function ScannerPanel({
     }
   };
 
-  const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    setFileError(null);
-
-    try {
-      // 1. Try native browser BarcodeDetector first when supported (much faster for 1D EAN-13 photos)
-      const BarcodeDetectorCtor = (window as unknown as {
-        BarcodeDetector?: new (opts?: { formats?: string[] }) => {
-          detect: (src: ImageBitmapSource) => Promise<Array<{ rawValue?: string }>>;
-        };
-      }).BarcodeDetector;
-
-      if (BarcodeDetectorCtor) {
-        try {
-          const bitmap = await createImageBitmap(file);
-          const detector = new BarcodeDetectorCtor({
-            formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'qr_code'],
-          });
-          const codes = await detector.detect(bitmap);
-          bitmap.close?.();
-          const hit = codes.find((c) => c.rawValue && c.rawValue.trim())?.rawValue;
-          if (hit) {
-            handleDecoded(hit);
-            return;
-          }
-        } catch {
-          // Fall through to html5-qrcode decoder
-        }
-      }
-
-      const wasScanning = isScanning;
-      if (wasScanning) {
-        await stopScanner();
-      }
-      const tempScanner = new Html5Qrcode(READER_ELEMENT_ID, {
-        formatsToSupport: SUPPORTED_FORMATS,
-        experimentalFeatures: {
-          useBarCodeDetectorIfSupported: true,
-        },
-        verbose: false,
-      });
-      try {
-        const result = await tempScanner.scanFile(file, false);
-        handleDecoded(result);
-      } finally {
-        try {
-          tempScanner.clear();
-        } catch {
-          // ignore cleanup race
-        }
-      }
-    } catch {
-      setFileError('بارکد معتبری در تصویر انتخاب‌شده پیدا نشد. تصویری واضح‌تر و با نور بهتر امتحان کنید.');
-    }
-  };
-
   const handleManualSubmit = (e: FormEvent) => {
     e.preventDefault();
     const cleaned = toEnglishDigits(manualCode).trim();
@@ -471,10 +429,12 @@ export default function ScannerPanel({
         <div className="flex items-center justify-between gap-3">
           <div>
             <h2 className="text-base sm:text-lg font-bold text-[#14211C]">
-              اسکن دو مرحله‌ای هوشمند
+              {scanMode === 'express' ? 'اسکن و تشخیص فوری کالا' : 'اسکن دو مرحله‌ای هوشمند'}
             </h2>
             <p className="text-xs sm:text-sm text-[#5B645E] mt-0.5">
-              مرحله ۱: بررسی بارکد · مرحله ۲: تطبیق تصویری کالا (ضدتقلب)
+              {scanMode === 'express'
+                ? 'بارکد را بگیرید تا کالا فوراً شناسایی و بدون توقف به سبد اضافه شود'
+                : 'مرحله ۱: اسکن بارکد · مرحله ۲: تطبیق خودکار تصویر با دوربین'}
             </p>
           </div>
           <div className="flex items-center gap-1.5">
@@ -518,21 +478,32 @@ export default function ScannerPanel({
           </div>
         </div>
 
-        {/* Clean 2-Step Verification Strip */}
-        <div className="flex items-center gap-3 px-3.5 py-2.5 rounded-2xl bg-[#FAF7F2] border border-[#E6DFD3] text-xs">
-          <div className={`flex items-center gap-1.5 font-semibold shrink-0 ${isPaused ? 'text-[#0B5D47]' : 'text-[#14211C]'}`}>
-            <span className={`w-5 h-5 rounded-full flex items-center justify-center text-[11px] font-bold ${isPaused ? 'bg-[#0B5D47] text-white' : 'bg-[#0B5D47]/12 text-[#0B5D47]'}`}>
-              ۱
-            </span>
-            <span>خواندن بارکد</span>
-          </div>
-          <div className="h-[1.5px] flex-1 bg-[#E6DFD3]" />
-          <div className={`flex items-center gap-1.5 font-semibold shrink-0 ${isPaused ? 'text-[#A66A14]' : 'text-[#5B645E]'}`}>
-            <span className={`w-5 h-5 rounded-full flex items-center justify-center text-[11px] font-bold ${isPaused ? 'bg-[#C8821D] text-white' : 'bg-[#E6DFD3] text-[#5B645E]'}`}>
-              ۲
-            </span>
-            <span>تشخیص شیء با هوش مصنوعی</span>
-          </div>
+        {/* Scan Mode Toggle: Express Instant Recognition vs Camera Anti-Fraud Verify */}
+        <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-[#FAF7F2] border border-[#E6DFD3]">
+          <button
+            type="button"
+            onClick={() => onScanModeChange('express')}
+            className={`min-h-[38px] px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+              scanMode === 'express'
+                ? 'bg-[#0B5D47] text-white shadow-sm'
+                : 'text-[#5B645E] hover:text-[#14211C]'
+            }`}
+          >
+            <Zap className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">اسکن و تشخیص سریع</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onScanModeChange('verify')}
+            className={`min-h-[38px] px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+              scanMode === 'verify'
+                ? 'bg-[#24515b] text-white shadow-sm'
+                : 'text-[#5B645E] hover:text-[#14211C]'
+            }`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">تطبیق دوربین (ضدتقلب)</span>
+          </button>
         </div>
 
         {/* Optical Dark Viewfinder Viewport */}
@@ -572,14 +543,6 @@ export default function ScannerPanel({
                 >
                   <Camera className="w-4 h-4" />
                   <span>{isStarting ? 'در حال اتصال...' : 'فعال‌سازی دوربین'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="min-h-[44px] px-4 py-2.5 rounded-xl bg-white/12 hover:bg-white/20 border border-white/20 text-white text-sm font-medium flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <Upload className="w-4 h-4" />
-                  <span>آپلود تصویر بارکد</span>
                 </button>
               </div>
             </div>
@@ -752,29 +715,63 @@ export default function ScannerPanel({
               <span>{isStarting ? 'در حال فعال‌سازی...' : 'روشن کردن دوربین'}</span>
             </button>
           )}
-
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="min-h-[44px] px-4 py-2 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] hover:border-[#0B5D47] text-[#2E3C36] text-sm font-medium flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <Upload className="w-4 h-4" />
-            <span>اسکن از روی عکس</span>
-          </button>
-
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/*"
-            className="hidden"
-            onChange={handleFileChange}
-          />
+          <span className="text-xs text-[#5B645E]">
+            فقط اسکن زنده با دوربین و ورود بارکد
+          </span>
         </div>
 
-        {fileError && (
-          <div className="flex items-center gap-2 text-sm text-[#B91C1C] bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
-            <AlertCircle className="w-4 h-4 shrink-0" />
-            <span>{fileError}</span>
+        {/* Instant Product Recognition Result Card */}
+        {lastRecognizedItem && (
+          <div
+            key={lastRecognizedItem.timestamp}
+            className="rounded-2xl bg-[#0B5D47]/[0.06] border border-[#0B5D47]/20 p-3 flex items-center justify-between gap-3 animate-pop-in"
+          >
+            <div className="flex items-center gap-3 min-w-0 flex-1">
+              <CategoryThumb
+                category={lastRecognizedItem.product.category}
+                barcode={lastRecognizedItem.product.barcode}
+                productName={lastRecognizedItem.product.name}
+                alt={lastRecognizedItem.product.name}
+                className="w-12 h-12 rounded-xl shrink-0 ring-1 ring-black/5"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 text-[11px] font-bold text-[#0B5D47]">
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>تشخیص سریع کالا انجام و به سبد اضافه شد</span>
+                </div>
+                <p className="text-sm font-extrabold text-[#14211C] truncate mt-0.5">
+                  {lastRecognizedItem.product.name}
+                </p>
+                <p className="text-[11px] text-[#5B645E] truncate tabular-nums">
+                  {lastRecognizedItem.product.brand} · {lastRecognizedItem.product.category} ·{' '}
+                  <span className="font-bold text-[#0B5D47]">
+                    {formatToman(lastRecognizedItem.product.price)}
+                  </span>
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => onQuickSelectProduct(lastRecognizedItem.product.barcode)}
+                className="min-h-[36px] px-2.5 rounded-xl bg-[#0B5D47] hover:bg-[#094C3A] text-white text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                title="افزودن یک عدد دیگر"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>۱+</span>
+              </button>
+              {onRequestVisualVerify && (
+                <button
+                  type="button"
+                  onClick={() => onRequestVisualVerify(lastRecognizedItem.product)}
+                  className="min-h-[36px] px-2.5 rounded-xl bg-white border border-[#E6DFD3] hover:border-[#0B5D47] text-[#2E3C36] text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+                  title="بررسی تصویری کالا با دوربین"
+                >
+                  <ScanSearch className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">دوربین</span>
+                </button>
+              )}
+            </div>
           </div>
         )}
 
@@ -803,20 +800,20 @@ export default function ScannerPanel({
         </form>
       </div>
 
-      {/* Quick Demo Scan Showcase Strip */}
+      {/* Quick Demo Scan Showcase Strip (Direct 1-Tap Add — Zero Extra Scan) */}
       <div className="store-card rounded-3xl p-4 sm:p-5">
         <div className="flex items-center justify-between gap-2 mb-3.5">
           <h3 className="text-sm sm:text-base font-bold text-[#14211C]">
             پیشنهادهای سریع برای افزودن به سبد
           </h3>
-          <span className="text-xs text-[#6B736E]">شبیه‌سازی اسکن</span>
+          <span className="text-xs font-medium text-[#0B5D47]">افزودن فوری با یک لمس</span>
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
           {sampleProducts.map((product) => (
             <button
               key={product.barcode}
               type="button"
-              onClick={() => onBarcodeDetected(product.barcode)}
+              onClick={() => onQuickSelectProduct(product.barcode)}
               className="group store-card-interactive min-h-[72px] text-right p-2.5 rounded-2xl bg-[#FAF7F2] border border-[#E6DFD3] hover:bg-white flex items-center gap-3 cursor-pointer"
             >
               <CategoryThumb

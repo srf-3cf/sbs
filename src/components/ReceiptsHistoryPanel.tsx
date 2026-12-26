@@ -6,7 +6,7 @@ import { formatDateTimeFa, formatNumberFa, formatToman, toEnglishDigits } from '
 interface ReceiptsHistoryPanelProps {
   receipts: Receipt[];
   onSelectReceipt: (receipt: Receipt) => void;
-  onDeleteReceipt: (id: string) => void;
+  onDeleteReceipt?: (id: string) => void;
   onGoToScanner: () => void;
 }
 
@@ -88,7 +88,7 @@ export default function ReceiptsHistoryPanel({
       ) : (
         <div className="store-card rounded-3xl divide-y divide-[#EFEAE0] overflow-hidden">
           {filtered.map((receipt) => {
-            const qty = receipt.items.reduce((s, i) => s + i.quantity, 0);
+            const qty = receipt.itemCount ?? receipt.items.reduce((s, i) => s + i.quantity, 0);
             return (
               <div
                 key={receipt.id}
@@ -123,7 +123,7 @@ export default function ReceiptsHistoryPanel({
                     {formatToman(receipt.total)}
                   </span>
 
-                  {pendingDelete === receipt.id ? (
+                  {onDeleteReceipt && pendingDelete === receipt.id ? (
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
@@ -145,14 +145,16 @@ export default function ReceiptsHistoryPanel({
                     </div>
                   ) : (
                     <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => setPendingDelete(receipt.id)}
-                        aria-label={`حذف رسید ${receipt.id}`}
-                        className="min-h-[36px] min-w-[36px] rounded-lg text-[#7A827C] hover:text-[#B91C1C] hover:bg-red-50 flex items-center justify-center cursor-pointer"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      {onDeleteReceipt && (
+                        <button
+                          type="button"
+                          onClick={() => setPendingDelete(receipt.id)}
+                          aria-label={`حذف رسید ${receipt.id}`}
+                          className="min-h-[36px] min-w-[36px] rounded-lg text-[#7A827C] hover:text-[#B91C1C] hover:bg-red-50 flex items-center justify-center cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => onSelectReceipt(receipt)}

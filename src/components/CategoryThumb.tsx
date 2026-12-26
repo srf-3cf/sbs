@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Package } from 'lucide-react';
 import type { ProductCategory } from '../types/store';
-import { getProductVisual } from '../utils/storeVisuals';
+import { getProductVisual, subscribeStoreVisuals } from '../utils/storeVisuals';
 
 interface CategoryThumbProps {
   category: ProductCategory;
@@ -21,6 +21,14 @@ export default function CategoryThumb({
   imgClassName = '',
 }: CategoryThumbProps) {
   const [failed, setFailed] = useState(false);
+  const [, setVisualTick] = useState(0);
+
+  useEffect(() => {
+    return subscribeStoreVisuals(() => {
+      setVisualTick((t) => t + 1);
+    });
+  }, []);
+
   const visual = getProductVisual(category, barcode, productName ?? alt);
 
   useEffect(() => {
