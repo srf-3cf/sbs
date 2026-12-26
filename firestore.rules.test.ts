@@ -1,0 +1,100 @@
+/**
+ * Security Rules Verification Spec for ScanPay Firestore Rules.
+ * Covers the Dirty Dozen adversarial payloads defined in security_spec.md.
+ * Run against the Firebase Emulator Suite when configured locally.
+ */
+export const DIRTY_DOZEN_CASES = [
+  {
+    id: 1,
+    name: 'Unauthenticated product create',
+    op: 'create',
+    path: '/products/9999999999999',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 2,
+    name: 'Customer price tampering on product',
+    op: 'update',
+    path: '/products/6260112400105',
+    payload: { price: 1 },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 3,
+    name: 'Shadow field injection on product create',
+    op: 'create',
+    path: '/products/6260999999999',
+    payload: { isFeaturedHack: true },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 4,
+    name: 'Negative price and stock poisoning',
+    op: 'create',
+    path: '/products/6260999999998',
+    payload: { price: -5000, stock: -10 },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 5,
+    name: 'ID poisoning (>128 chars or illegal chars)',
+    op: 'create',
+    path: '/products/' + 'a'.repeat(150),
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 6,
+    name: 'Unverified email spoofing as bootstrapped admin',
+    op: 'create',
+    path: '/admins/spoofed',
+    auth: { email: 'rexofficial545@gmail.com', email_verified: false },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 7,
+    name: 'Self-assigned admin escalation',
+    op: 'create',
+    path: '/admins/regularUser',
+    payload: { role: 'admin' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 8,
+    name: 'Unauthorized promoCodes list scraping',
+    op: 'list',
+    path: '/promoCodes',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 9,
+    name: 'Cross-user receipt read',
+    op: 'get',
+    path: '/receipts/SP-261225-10001',
+    auth: { uid: 'userB' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 10,
+    name: 'Receipt ownerId spoofing on create',
+    op: 'create',
+    path: '/receipts/SP-261225-10002',
+    payload: { ownerId: 'userA' },
+    auth: { uid: 'userB' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 11,
+    name: 'Client-forged createdAt timestamp on receipt',
+    op: 'create',
+    path: '/receipts/SP-261225-10003',
+    payload: { createdAt: '2020-01-01T00:00:00Z' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 12,
+    name: 'Audit log deletion or update attempt',
+    op: 'delete',
+    path: '/auditLogs/log1',
+    expected: 'PERMISSION_DENIED',
+  },
+] as const;

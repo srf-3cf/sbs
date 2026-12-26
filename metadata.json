@@ -1,0 +1,6 @@
+{
+  "name": "اسکن‌پی — اسکنر بارکد و صندوق هوشمند",
+  "description": "اپلیکیشن هوشمند اسکن بارکد با دوربین، مدیریت سبد خرید، پرداخت سریع و صدور رسید دیجیتال قابل چاپ و دانلود.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

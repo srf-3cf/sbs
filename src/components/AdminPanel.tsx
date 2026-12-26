@@ -1,0 +1,1434 @@
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import {
+  ShieldCheck,
+  Package,
+  Tag,
+  ReceiptText,
+  Users,
+  ScrollText,
+  Plus,
+  Pencil,
+  Trash2,
+  ScanBarcode,
+  X,
+  Search,
+  Database,
+  LogIn,
+  Copy,
+  Check,
+  RefreshCw,
+  RotateCcw,
+  Lock,
+} from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
+import {
+  deleteProductFromCloud,
+  deletePromoCodeFromCloud,
+  fetchAllProductsForStaff,
+  fetchAllPromoCodes,
+  fetchAllReceiptsForAdmin,
+  fetchAuditLogs,
+  fetchReceiptItems,
+  fetchRolesCollection,
+  grantRoleInCloud,
+  refundReceiptInCloud,
+  revokeRoleInCloud,
+  saveProductToCloud,
+  savePromoCodeToCloud,
+  saveStoreSettingsToCloud,
+  seedInitialCatalogToCloud,
+} from '../services/storeDb';
+import { CATEGORIES } from '../data/products';
+import type {
+  AuditLog,
+  DiscountCode,
+  Product,
+  ProductCategory,
+  Receipt,
+  RoleEntry,
+  StoreSettings,
+} from '../types/store';
+import { formatDateTimeFa, formatNumberFa, formatToman, toEnglishDigits } from '../utils/format';
+import { BOOTSTRAPPED_ADMIN_EMAIL } from '../lib/firebase';
+import BarcodeSvg, { computeEan13CheckDigit } from './BarcodeSvg';
+import CategoryThumb from './CategoryThumb';
+
+type AdminSubTab = 'products' | 'promos' | 'orders' | 'roles' | 'audit';
+
+interface AdminPanelProps {
+  storeSettings: StoreSettings;
+  onSettingsUpdated: (settings: StoreSettings) => void;
+  onCatalogChanged: () => void;
+  onInspectReceipt: (receipt: Receipt) => void;
+}
+
+export default function AdminPanel({
+  storeSettings,
+  onSettingsUpdated,
+  onCatalogChanged,
+  onInspectReceipt,
+}: AdminPanelProps) {
+  const {
+    user,
+    role,
+    isAdmin,
+    isStaff,
+    isBootstrappedAdmin,
+    authError,
+    signInWithGoogle,
+  } = useAuth();
+
+  const [subTab, setSubTab] = useState<AdminSubTab>('products');
+  const [loading, setLoading] = useState(false);
+  const [toast, setToast] = useState<{ text: string; type: 'ok' | 'err' } | null>(null);
+  const [copiedUid, setCopiedUid] = useState(false);
+
+  // Data states
+  const [products, setProducts] = useState<Product[]>([]);
+  const [promos, setPromos] = useState<DiscountCode[]>([]);
+  const [orders, setOrders] = useState<Receipt[]>([]);
+  const [adminsList, setAdminsList] = useState<RoleEntry[]>([]);
+  const [staffList, setStaffList] = useState<RoleEntry[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+
+  // Filters & search
+  const [productQuery, setProductQuery] = useState('');
+  const [productCat, setProductCat] = useState<'همه' | ProductCategory>('همه');
+  const [confirmDeleteBarcode, setConfirmDeleteBarcode] = useState<string | null>(null);
+  const [confirmDeletePromo, setConfirmDeletePromo] = useState<string | null>(null);
+  const [confirmRefundId, setConfirmRefundId] = useState<string | null>(null);
+
+  // Product modal state
+  const [showProductModal, setShowProductModal] = useState(false);
+  const [editingProduct, setEditingProduct] = useState<Product | null>(null);
+  const [barcodePreview, setBarcodePreview] = useState<Product | null>(null);
+  const [pBarcode, setPBarcode] = useState('');
+  const [pName, setPName] = useState('');
+  const [pBrand, setPBrand] = useState('');
+  const [pCategory, setPCategory] = useState<ProductCategory>('خواربار');
+  const [pUnit, setPUnit] = useState('۱ عدد');
+  const [pPrice, setPPrice] = useState('');
+  const [pStock, setPStock] = useState('50');
+  const [pSku, setPSku] = useState('');
+  const [pDesc, setPDesc] = useState('');
+  const [pActive, setPActive] = useState(true);
+  const [pError, setPError] = useState<string | null>(null);
+  const [pSaving, setPSaving] = useState(false);
+
+  // Promo form state
+  const [showPromoModal, setShowPromoModal] = useState(false);
+  const [editingPromo, setEditingPromo] = useState<DiscountCode | null>(null);
+  const [prCode, setPrCode] = useState('');
+  const [prType, setPrType] = useState<'percent' | 'fixed'>('percent');
+  const [prValue, setPrValue] = useState('');
+  const [prLabel, setPrLabel] = useState('');
+  const [prMinTotal, setPrMinTotal] = useState('0');
+  const [prActive, setPrActive] = useState(true);
+  const [prError, setPrError] = useState<string | null>(null);
+
+  // Role grant state
+  const [rType, setRType] = useState<'staff' | 'admin'>('staff');
+  const [rUid, setRUid] = useState('');
+  const [rEmail, setREmail] = useState('');
+  const [rName, setRName] = useState('');
+  const [rError, setRError] = useState<string | null>(null);
+
+  // Settings form state
+  const [sName, setSName] = useState(storeSettings.storeName);
+  const [sTerminal, setSTerminal] = useState(storeSettings.terminalId);
+  const [sVatEnabled, setSVatEnabled] = useState(storeSettings.defaultVatEnabled);
+  const [sVatPercent, setSVatPercent] = useState(String(storeSettings.vatPercent));
+  const [sFooter, setSFooter] = useState(storeSettings.receiptFooter ?? '');
+  const [sSaving, setSSaving] = useState(false);
+
+  const notify = (text: string, type: 'ok' | 'err' = 'ok') => {
+    setToast({ text, type });
+    setTimeout(() => setToast(null), 3500);
+  };
+
+  useEffect(() => {
+    setSName(storeSettings.storeName);
+    setSTerminal(storeSettings.terminalId);
+    setSVatEnabled(storeSettings.defaultVatEnabled);
+    setSVatPercent(String(storeSettings.vatPercent));
+    setSFooter(storeSettings.receiptFooter ?? '');
+  }, [storeSettings]);
+
+  const loadData = useCallback(async () => {
+    if (!isStaff) return;
+    setLoading(true);
+    try {
+      const prods = await fetchAllProductsForStaff();
+      setProducts(prods);
+
+      if (isAdmin) {
+        const [promoData, orderData, staffData, adminData, logData] = await Promise.all([
+          fetchAllPromoCodes(),
+          fetchAllReceiptsForAdmin(),
+          fetchRolesCollection('staff'),
+          fetchRolesCollection('admins'),
+          fetchAuditLogs(),
+        ]);
+        setPromos(promoData);
+        setOrders(orderData);
+        setStaffList(staffData);
+        setAdminsList(adminData);
+        setAuditLogs(logData);
+      }
+    } catch (err) {
+      notify('خطا در دریافت اطلاعات از دیتابیس.', 'err');
+      console.error(err);
+    } finally {
+      setLoading(false);
+    }
+  }, [isAdmin, isStaff]);
+
+  useEffect(() => {
+    void loadData();
+  }, [loadData]);
+
+  const filteredProducts = useMemo(() => {
+    const q = toEnglishDigits(productQuery.trim().toLowerCase());
+    return products
+      .filter((p) => {
+        if (productCat !== 'همه' && p.category !== productCat) return false;
+        if (!q) return true;
+        return (
+          p.name.toLowerCase().includes(q) ||
+          p.brand.toLowerCase().includes(q) ||
+          p.barcode.toLowerCase().includes(q) ||
+          (p.sku ?? '').toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => a.name.localeCompare(b.name, 'fa'));
+  }, [products, productQuery, productCat]);
+
+  const lowStockCount = useMemo(
+    () => products.filter((p) => (p.stock ?? 0) <= 10).length,
+    [products]
+  );
+  const activeProductsCount = useMemo(
+    () => products.filter((p) => p.isActive !== false).length,
+    [products]
+  );
+  const totalRevenue = useMemo(
+    () => orders.filter((o) => o.status !== 'refunded').reduce((s, o) => s + o.total, 0),
+    [orders]
+  );
+
+  const openNewProduct = () => {
+    setEditingProduct(null);
+    const body = '626' + String(Math.floor(100000000 + Math.random() * 899999999));
+    setPBarcode(body + String(computeEan13CheckDigit(body)));
+    setPName('');
+    setPBrand('');
+    setPCategory('خواربار');
+    setPUnit('۱ عدد');
+    setPPrice('');
+    setPStock('50');
+    setPSku('');
+    setPDesc('');
+    setPActive(true);
+    setPError(null);
+    setShowProductModal(true);
+  };
+
+  const openEditProduct = (p: Product) => {
+    setEditingProduct(p);
+    setPBarcode(p.barcode);
+    setPName(p.name);
+    setPBrand(p.brand);
+    setPCategory(p.category);
+    setPUnit(p.unit);
+    setPPrice(String(p.price));
+    setPStock(String(p.stock ?? 0));
+    setPSku(p.sku ?? '');
+    setPDesc(p.description ?? '');
+    setPActive(p.isActive !== false);
+    setPError(null);
+    setShowProductModal(true);
+  };
+
+  const handleSaveProduct = async (e: FormEvent) => {
+    e.preventDefault();
+    setPError(null);
+    const priceNum = Number(toEnglishDigits(pPrice).replace(/[^0-9]/g, ''));
+    const stockNum = Number(toEnglishDigits(pStock).replace(/[^0-9]/g, ''));
+
+    setPSaving(true);
+    try {
+      await saveProductToCloud(
+        {
+          barcode: toEnglishDigits(pBarcode).trim(),
+          name: pName.trim(),
+          brand: pBrand.trim() || 'متفرقه',
+          category: pCategory,
+          unit: pUnit.trim() || '۱ عدد',
+          price: priceNum,
+          stock: Number.isFinite(stockNum) ? stockNum : 0,
+          sku: pSku.trim(),
+          description: pDesc.trim(),
+          isActive: pActive,
+        },
+        Boolean(editingProduct)
+      );
+      setShowProductModal(false);
+      notify(editingProduct ? 'کالا با موفقیت ویرایش شد.' : 'کالای جدید در دیتابیس ثبت شد.');
+      await loadData();
+      onCatalogChanged();
+    } catch (err) {
+      setPError(err instanceof Error ? err.message : 'ثبت کالا با خطا مواجه شد.');
+    } finally {
+      setPSaving(false);
+    }
+  };
+
+  const handleDeleteProduct = async (p: Product) => {
+    try {
+      await deleteProductFromCloud(p.barcode, p.name);
+      setConfirmDeleteBarcode(null);
+      notify(`کالای «${p.name}» حذف شد.`);
+      await loadData();
+      onCatalogChanged();
+    } catch {
+      notify('حذف کالا با خطا مواجه شد (فقط مدیر مجاز به حذف است).', 'err');
+    }
+  };
+
+  const handleSeedCatalog = async () => {
+    setLoading(true);
+    try {
+      const count = await seedInitialCatalogToCloud();
+      notify(`${formatNumberFa(count)} کالا و کد تخفیف پیش‌فرض در دیتابیس بارگذاری شد.`);
+      await loadData();
+      onCatalogChanged();
+    } catch {
+      notify('بارگذاری اولیه با خطا مواجه شد.', 'err');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSavePromo = async (e: FormEvent) => {
+    e.preventDefault();
+    setPrError(null);
+    const val = Number(toEnglishDigits(prValue).replace(/[^0-9]/g, ''));
+    const min = Number(toEnglishDigits(prMinTotal).replace(/[^0-9]/g, ''));
+    try {
+      await savePromoCodeToCloud(
+        {
+          code: toEnglishDigits(prCode).trim().toUpperCase(),
+          type: prType,
+          value: val,
+          label: prLabel.trim(),
+          minTotal: Number.isFinite(min) ? min : 0,
+          isActive: prActive,
+        },
+        Boolean(editingPromo)
+      );
+      setShowPromoModal(false);
+      notify('کد تخفیف با موفقیت ذخیره شد.');
+      await loadData();
+    } catch (err) {
+      setPrError(err instanceof Error ? err.message : 'ذخیره کد تخفیف ناموفق بود.');
+    }
+  };
+
+  const handleGrantRole = async (e: FormEvent) => {
+    e.preventDefault();
+    setRError(null);
+    try {
+      await grantRoleInCloud(rType === 'admin' ? 'admins' : 'staff', {
+        uid: rUid,
+        email: rEmail,
+        displayName: rName || rEmail.split('@')[0],
+      });
+      setRUid('');
+      setREmail('');
+      setRName('');
+      notify('سطح دسترسی با موفقیت اعطا شد.');
+      await loadData();
+    } catch (err) {
+      setRError(err instanceof Error ? err.message : 'ثبت دسترسی ناموفق بود.');
+    }
+  };
+
+  const handleSaveSettings = async (e: FormEvent) => {
+    e.preventDefault();
+    setSSaving(true);
+    try {
+      const next: StoreSettings = {
+        storeName: sName.trim(),
+        terminalId: toEnglishDigits(sTerminal).trim(),
+        defaultVatEnabled: sVatEnabled,
+        vatPercent: Math.max(0, Math.min(30, Number(toEnglishDigits(sVatPercent)) || 10)),
+        receiptFooter: sFooter.trim(),
+      };
+      await saveStoreSettingsToCloud(next);
+      onSettingsUpdated(next);
+      notify('تنظیمات فروشگاه ذخیره شد.');
+      await loadData();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'ذخیره تنظیمات ناموفق بود.', 'err');
+    } finally {
+      setSSaving(false);
+    }
+  };
+
+  const handleOpenOrder = async (receipt: Receipt) => {
+    try {
+      const items = await fetchReceiptItems(receipt.id);
+      onInspectReceipt({ ...receipt, items });
+    } catch {
+      notify('بارگذاری اقلام رسید ناموفق بود.', 'err');
+    }
+  };
+
+  const handleRefund = async (receiptId: string) => {
+    try {
+      await refundReceiptInCloud(receiptId);
+      setConfirmRefundId(null);
+      notify(`رسید ${receiptId} به وضعیت مرجوع‌شده تغییر یافت.`);
+      await loadData();
+    } catch {
+      notify('ثبت مرجوعی ناموفق بود.', 'err');
+    }
+  };
+
+  // Security Gate: Not Signed In or Customer Role
+  if (!user) {
+    return (
+      <div className="max-w-lg mx-auto py-10">
+        <div className="store-card rounded-3xl p-7 text-center space-y-5 animate-fade-up">
+          <div className="w-14 h-14 rounded-2xl bg-[#0B5D47]/10 text-[#0B5D47] flex items-center justify-center mx-auto">
+            <Lock className="w-7 h-7" />
+          </div>
+          <div>
+            <h2 className="text-xl font-extrabold text-[#14211C]">
+              پنل امن مدیریت فروشگاه
+            </h2>
+            <p className="text-sm text-[#5B645E] mt-2 leading-relaxed">
+              برای تعریف و ویرایش کالاها، مدیریت موجودی انبار، کدهای تخفیف، مشاهده گزارش‌های فروش و کنترل دسترسی‌ها، با حساب گوگل تأییدشده وارد شوید.
+            </p>
+          </div>
+          {authError && (
+            <p className="text-xs text-[#B91C1C] bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
+              {authError}
+            </p>
+          )}
+          <button
+            type="button"
+            onClick={signInWithGoogle}
+            className="btn-store-primary w-full min-h-[48px] px-5 rounded-xl text-white text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <LogIn className="w-4 h-4" />
+            <span>ورود امن با حساب گوگل</span>
+          </button>
+          <p className="text-xs text-[#7A827C]">
+            تمامی عملیات مدیریتی توسط قوانین امنیتی دیتابیس و لاگ حسابرسی محافظت می‌شوند.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isStaff) {
+    return (
+      <div className="max-w-lg mx-auto py-10">
+        <div className="store-card rounded-3xl p-7 text-center space-y-4 animate-fade-up">
+          <div className="w-14 h-14 rounded-2xl bg-[#FCF3E3] text-[#A66A14] flex items-center justify-center mx-auto">
+            <ShieldCheck className="w-7 h-7" />
+          </div>
+          <h2 className="text-lg font-bold text-[#14211C]">عدم دسترسی به پنل مدیریت</h2>
+          <p className="text-sm text-[#5B645E] leading-relaxed">
+            شما با حساب <span className="font-mono text-[#14211C]" dir="ltr">{user.phoneNumber || user.email}</span> وارد شده‌اید، اما نقش این حساب <strong>مشتری</strong> است و اجازه تعریف یا تغییر اقلام فروشگاه را ندارد.
+          </p>
+          <div className="rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] p-3.5 text-xs text-right space-y-1.5">
+            <p className="text-[#5B645E]">شناسه کاربری (UID) برای ارسال به مدیر فروشگاه:</p>
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-mono text-[#14211C] truncate" dir="ltr">
+                {user.uid}
+              </span>
+              <button
+                type="button"
+                onClick={async () => {
+                  await navigator.clipboard.writeText(user.uid);
+                  setCopiedUid(true);
+                  setTimeout(() => setCopiedUid(false), 2000);
+                }}
+                className="min-h-[34px] px-2.5 rounded-lg bg-white border border-[#E6DFD3] text-xs font-semibold flex items-center gap-1 cursor-pointer shrink-0"
+              >
+                {copiedUid ? <Check className="w-3.5 h-3.5 text-[#0B5D47]" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copiedUid ? 'کپی شد' : 'کپی'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-5">
+      {/* Header & Role Summary */}
+      <div className="store-card rounded-3xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div>
+          <h1 className="text-lg sm:text-xl font-extrabold text-[#14211C]">
+            پنل مدیریت فروشگاه و امنیت دیتابیس
+          </h1>
+          <p className="text-xs sm:text-sm text-[#5B645E] mt-1">
+            {user.email} · سطح دسترسی: {isBootstrappedAdmin ? 'مدیر ارشد' : role === 'admin' ? 'مدیر فروشگاه' : 'اپراتور / فروشنده'}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void loadData()}
+            disabled={loading}
+            className="min-h-[40px] px-3.5 rounded-xl border border-[#E6DFD3] hover:bg-[#FAF7F2] text-xs font-semibold text-[#2E3C36] flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>بروزرسانی</span>
+          </button>
+          {isAdmin && products.length === 0 && (
+            <button
+              type="button"
+              onClick={handleSeedCatalog}
+              disabled={loading}
+              className="min-h-[40px] px-4 rounded-xl bg-[#14211C] hover:bg-[#22352E] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <Database className="w-3.5 h-3.5" />
+              <span>بارگذاری اقلام اولیه</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={openNewProduct}
+            className="btn-store-primary min-h-[40px] px-4 rounded-xl text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+          >
+            <Plus className="w-4 h-4" />
+            <span>تعریف کالای جدید</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Inline Toast */}
+      {toast && (
+        <div
+          className={`px-4 py-3 rounded-xl text-sm font-medium border ${
+            toast.type === 'ok'
+              ? 'bg-[#0B5D47]/[0.07] border-[#0B5D47]/20 text-[#0B5D47]'
+              : 'bg-red-50 border-red-200 text-[#B91C1C]'
+          }`}
+        >
+          {toast.text}
+        </div>
+      )}
+
+      {/* KPI Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <div className="store-card rounded-2xl p-4">
+          <p className="text-xs text-[#5B645E]">کل اقلام تعریف‌شده</p>
+          <p className="text-2xl font-extrabold text-[#14211C] mt-1 tabular-nums">
+            {formatNumberFa(products.length)}
+          </p>
+        </div>
+        <div className="store-card rounded-2xl p-4">
+          <p className="text-xs text-[#5B645E]">کالاهای فعال در اسکنر</p>
+          <p className="text-2xl font-extrabold text-[#0B5D47] mt-1 tabular-nums">
+            {formatNumberFa(activeProductsCount)}
+          </p>
+        </div>
+        <div className="store-card rounded-2xl p-4">
+          <p className="text-xs text-[#5B645E]">موجودی رو به اتمام (۱۰ یا کمتر)</p>
+          <p className={`text-2xl font-extrabold mt-1 tabular-nums ${lowStockCount > 0 ? 'text-[#A66A14]' : 'text-[#14211C]'}`}>
+            {formatNumberFa(lowStockCount)}
+          </p>
+        </div>
+        <div className="store-card rounded-2xl p-4">
+          <p className="text-xs text-[#5B645E]">{isAdmin ? 'مجموع فروش ثبت‌شده' : 'وضعیت اتصال'}</p>
+          <p className="text-xl sm:text-2xl font-extrabold text-[#14211C] mt-1 tabular-nums">
+            {isAdmin ? formatToman(totalRevenue) : 'دیتابیس متصل'}
+          </p>
+        </div>
+      </div>
+
+      {/* Sub Navigation Tabs */}
+      <div className="flex items-center gap-1.5 p-1.5 store-card rounded-2xl overflow-x-auto no-scrollbar">
+        {[
+          { id: 'products' as AdminSubTab, label: 'اقلام و موجودی', Icon: Package, show: true },
+          { id: 'promos' as AdminSubTab, label: 'کدهای تخفیف', Icon: Tag, show: isAdmin },
+          { id: 'orders' as AdminSubTab, label: 'رسیدها و فروش', Icon: ReceiptText, show: isAdmin },
+          { id: 'roles' as AdminSubTab, label: 'کاربران و نقش‌ها', Icon: Users, show: isAdmin },
+          { id: 'audit' as AdminSubTab, label: 'گزارش امنیتی و تنظیمات', Icon: ScrollText, show: isAdmin },
+        ]
+          .filter((t) => t.show)
+          .map(({ id, label, Icon }) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setSubTab(id)}
+              className={`min-h-[42px] px-4 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                subTab === id
+                  ? 'bg-[#0B5D47] text-white'
+                  : 'text-[#5B645E] hover:bg-[#FAF7F2] hover:text-[#14211C]'
+              }`}
+            >
+              <Icon className="w-4 h-4 shrink-0" />
+              <span>{label}</span>
+            </button>
+          ))}
+      </div>
+
+      {/* TAB 1: Products Management */}
+      {subTab === 'products' && (
+        <div className="store-card rounded-3xl overflow-hidden">
+          <div className="p-4 border-b border-[#E6DFD3] flex flex-col md:flex-row gap-3 md:items-center justify-between">
+            <div className="relative flex-1 max-w-md">
+              <Search className="w-4 h-4 text-[#5B645E] absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={productQuery}
+                onChange={(e) => setProductQuery(e.target.value)}
+                placeholder="جستجو بر اساس نام، بارکد، SKU یا برند..."
+                className="w-full min-h-[40px] pr-10 pl-3.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] focus:border-[#0B5D47] focus:bg-white focus:outline-none text-sm"
+              />
+            </div>
+            <div className="flex items-center gap-1.5 overflow-x-auto">
+              {(['همه', ...CATEGORIES] as const).map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setProductCat(cat)}
+                  className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer ${
+                    productCat === cat ? 'bg-[#14211C] text-white' : 'bg-[#FAF7F2] text-[#2E3C36]'
+                  }`}
+                >
+                  {cat}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {filteredProducts.length === 0 ? (
+            <div className="p-12 text-center space-y-3">
+              <p className="text-sm font-bold text-[#14211C]">
+                {products.length === 0
+                  ? 'هنوز کالایی در دیتابیس ابری تعریف نشده است.'
+                  : 'کالایی مطابق جستجو یافت نشد.'}
+              </p>
+              {products.length === 0 && (
+                <div className="flex flex-wrap items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={openNewProduct}
+                    className="btn-store-primary min-h-[42px] px-4 rounded-xl text-white text-xs font-semibold cursor-pointer"
+                  >
+                    تعریف اولین کالا
+                  </button>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={handleSeedCatalog}
+                      className="min-h-[42px] px-4 rounded-xl border border-[#E6DFD3] text-xs font-semibold text-[#14211C] hover:bg-[#FAF7F2] cursor-pointer"
+                    >
+                      بارگذاری ۱۸ کالای پیش‌فرض فروشگاه
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-right text-sm min-w-[760px]">
+                <thead className="bg-[#FAF7F2] border-b border-[#E6DFD3] text-xs text-[#5B645E]">
+                  <tr>
+                    <th className="py-3 px-4 font-semibold">کالا</th>
+                    <th className="py-3 px-4 font-semibold">بارکد</th>
+                    <th className="py-3 px-4 font-semibold">دسته</th>
+                    <th className="py-3 px-4 font-semibold">قیمت</th>
+                    <th className="py-3 px-4 font-semibold">موجودی</th>
+                    <th className="py-3 px-4 font-semibold">وضعیت</th>
+                    <th className="py-3 px-4 font-semibold">عملیات</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#EFEAE0]">
+                  {filteredProducts.map((p) => {
+                    const active = p.isActive !== false;
+                    const stock = p.stock ?? 0;
+                    return (
+                      <tr key={p.barcode} className="hover:bg-[#FAF7F2]">
+                        <td className="py-3 px-4">
+                          <div className="flex items-center gap-3">
+                            <CategoryThumb
+                              category={p.category}
+                              barcode={p.barcode}
+                              productName={p.name}
+                              alt={p.name}
+                              className="w-12 h-12 rounded-xl shrink-0 ring-1 ring-black/5"
+                            />
+                            <div className="min-w-0">
+                              <p className="font-semibold text-[#14211C] truncate">{p.name}</p>
+                              <p className="text-xs text-[#5B645E] mt-0.5 truncate">
+                                {p.brand} · {p.unit}
+                                {p.sku ? ` · ${p.sku}` : ''}
+                              </p>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 font-mono text-xs text-[#2E3C36]" dir="ltr" style={{ textAlign: 'right' }}>
+                          {p.barcode}
+                        </td>
+                        <td className="py-3 px-4 text-xs text-[#2E3C36]">{p.category}</td>
+                        <td className="py-3 px-4 font-bold text-[#0B5D47] tabular-nums whitespace-nowrap">
+                          {formatToman(p.price)}
+                        </td>
+                        <td className={`py-3 px-4 font-semibold tabular-nums ${stock <= 10 ? 'text-[#A66A14]' : 'text-[#14211C]'}`}>
+                          {formatNumberFa(stock)}
+                        </td>
+                        <td className="py-3 px-4 text-xs font-medium">
+                          <span className={active ? 'text-[#0B5D47]' : 'text-[#B91C1C]'}>
+                            {active ? 'فعال' : 'غیرفعال'}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4">
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => openEditProduct(p)}
+                              title="ویرایش کالا"
+                              className="min-h-[34px] min-w-[34px] rounded-lg border border-[#E6DFD3] hover:border-[#0B5D47] text-[#2E3C36] flex items-center justify-center cursor-pointer"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setBarcodePreview(p)}
+                              title="نمایش بارکد"
+                              className="min-h-[34px] min-w-[34px] rounded-lg border border-[#E6DFD3] hover:border-[#0B5D47] text-[#2E3C36] flex items-center justify-center cursor-pointer"
+                            >
+                              <ScanBarcode className="w-3.5 h-3.5" />
+                            </button>
+                            {isAdmin && (
+                              confirmDeleteBarcode === p.barcode ? (
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteProduct(p)}
+                                    className="min-h-[32px] px-2 rounded-lg bg-[#B91C1C] text-white text-xs font-semibold cursor-pointer"
+                                  >
+                                    حذف
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteBarcode(null)}
+                                    className="min-h-[32px] px-2 rounded-lg border border-[#E6DFD3] text-xs cursor-pointer"
+                                  >
+                                    لغو
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteBarcode(p.barcode)}
+                                  title="حذف کالا"
+                                  className="min-h-[34px] min-w-[34px] rounded-lg border border-[#E6DFD3] hover:border-[#B91C1C] text-[#7A827C] hover:text-[#B91C1C] flex items-center justify-center cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 2: Promo Codes */}
+      {subTab === 'promos' && isAdmin && (
+        <div className="store-card rounded-3xl p-5 space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-[#14211C]">مدیریت کدهای تخفیف</h2>
+              <p className="text-xs text-[#5B645E] mt-0.5">
+                کدها فقط توسط مدیر تعریف و لیست می‌شوند و مشتریان تنها امکان استعلام کد فعال را دارند.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setEditingPromo(null);
+                setPrCode('');
+                setPrType('percent');
+                setPrValue('10');
+                setPrLabel('');
+                setPrMinTotal('100000');
+                setPrActive(true);
+                setPrError(null);
+                setShowPromoModal(true);
+              }}
+              className="btn-store-primary min-h-[40px] px-4 rounded-xl text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <Plus className="w-4 h-4" />
+              <span>کد جدید</span>
+            </button>
+          </div>
+
+          {promos.length === 0 ? (
+            <p className="text-sm text-[#5B645E] py-8 text-center">کد تخفیفی در دیتابیس ثبت نشده است.</p>
+          ) : (
+            <div className="divide-y divide-[#E6DFD3]">
+              {promos.map((pr) => (
+                <div key={pr.code} className="py-3.5 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2.5">
+                      <span className="font-mono font-bold text-sm text-[#14211C]">{pr.code}</span>
+                      <span className={`text-xs font-semibold ${pr.isActive !== false ? 'text-[#0B5D47]' : 'text-[#B91C1C]'}`}>
+                        {pr.isActive !== false ? 'فعال' : 'غیرفعال'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-[#5B645E] mt-0.5 tabular-nums">
+                      {pr.label} · {pr.type === 'percent' ? `${formatNumberFa(pr.value)}٪` : formatToman(pr.value)} · حداقل خرید {formatToman(pr.minTotal)}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingPromo(pr);
+                        setPrCode(pr.code);
+                        setPrType(pr.type);
+                        setPrValue(String(pr.value));
+                        setPrLabel(pr.label);
+                        setPrMinTotal(String(pr.minTotal));
+                        setPrActive(pr.isActive !== false);
+                        setPrError(null);
+                        setShowPromoModal(true);
+                      }}
+                      className="min-h-[34px] px-3 rounded-lg border border-[#E6DFD3] text-xs font-semibold cursor-pointer"
+                    >
+                      ویرایش
+                    </button>
+                    {confirmDeletePromo === pr.code ? (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await deletePromoCodeFromCloud(pr.code);
+                          setConfirmDeletePromo(null);
+                          notify('کد تخفیف حذف شد.');
+                          await loadData();
+                        }}
+                        className="min-h-[34px] px-3 rounded-lg bg-[#B91C1C] text-white text-xs font-semibold cursor-pointer"
+                      >
+                        تأیید حذف
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeletePromo(pr.code)}
+                        className="min-h-[34px] px-3 rounded-lg border border-[#E6DFD3] text-xs text-[#B91C1C] cursor-pointer"
+                      >
+                        حذف
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 3: Store Orders / Receipts */}
+      {subTab === 'orders' && isAdmin && (
+        <div className="store-card rounded-3xl overflow-hidden">
+          <div className="p-5 border-b border-[#E6DFD3]">
+            <h2 className="text-base font-bold text-[#14211C]">گزارش فروش و رسیدهای ابری</h2>
+            <p className="text-xs text-[#5B645E] mt-0.5 tabular-nums">
+              {formatNumberFa(orders.length)} رسید ثبت‌شده در دیتابیس · جمع فروش خالص: {formatToman(totalRevenue)}
+            </p>
+          </div>
+          {orders.length === 0 ? (
+            <p className="p-10 text-center text-sm text-[#5B645E]">هنوز سفارشی توسط کاربران واردشده ثبت نشده است.</p>
+          ) : (
+            <div className="divide-y divide-[#E6DFD3]">
+              {orders.map((ord) => (
+                <div key={ord.id} className="p-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono font-bold text-sm text-[#14211C]" dir="ltr">{ord.id}</span>
+                      <span className={`text-xs font-semibold ${ord.status === 'refunded' ? 'text-[#B91C1C]' : 'text-[#0B5D47]'}`}>
+                        {ord.status === 'refunded' ? 'مرجوع‌شده' : 'پرداخت موفق'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-[#5B645E] mt-1 tabular-nums">
+                      {formatDateTimeFa(ord.createdAt)} · {ord.ownerPhone || ord.ownerEmail || 'خریدار'} · {ord.paymentLabel}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2.5">
+                    <span className="font-extrabold text-[#0B5D47] tabular-nums">{formatToman(ord.total)}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenOrder(ord)}
+                      className="min-h-[36px] px-3 rounded-lg border border-[#E6DFD3] text-xs font-semibold hover:bg-[#FAF7F2] cursor-pointer"
+                    >
+                      مشاهده رسید
+                    </button>
+                    {ord.status !== 'refunded' && (
+                      confirmRefundId === ord.id ? (
+                        <button
+                          type="button"
+                          onClick={() => handleRefund(ord.id)}
+                          className="min-h-[36px] px-3 rounded-lg bg-[#B91C1C] text-white text-xs font-semibold cursor-pointer"
+                        >
+                          تأیید مرجوعی
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmRefundId(ord.id)}
+                          className="min-h-[36px] px-3 rounded-lg border border-[#E6DFD3] text-xs text-[#A66A14] hover:bg-[#FCF3E3] flex items-center gap-1 cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>مرجوعی</span>
+                        </button>
+                      )
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 4: RBAC Roles Management */}
+      {subTab === 'roles' && isAdmin && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="lg:col-span-5 store-card rounded-3xl p-5">
+            <h2 className="text-base font-bold text-[#14211C]">اعطای سطح دسترسی</h2>
+            <p className="text-xs text-[#5B645E] mt-1 leading-relaxed">
+              فروشندگان (Staff) می‌توانند کالا تعریف و ویرایش کنند. مدیران (Admin) علاوه بر آن، اجازه حذف کالا، کد تخفیف، مرجوعی و مشاهده لاگ امنیتی دارند.
+            </p>
+            <form onSubmit={handleGrantRole} className="mt-4 space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-[#2E3C36] mb-1">نقش کاربری</label>
+                <select
+                  value={rType}
+                  onChange={(e) => setRType(e.target.value as 'staff' | 'admin')}
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm"
+                >
+                  <option value="staff">فروشنده / اپراتور (Staff)</option>
+                  {isBootstrappedAdmin && <option value="admin">مدیر فروشگاه (Admin)</option>}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#2E3C36] mb-1">شناسه کاربری (Firebase UID)</label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={rUid}
+                  onChange={(e) => setRUid(e.target.value)}
+                  placeholder="مثال: x8K29s..."
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#2E3C36] mb-1">ایمیل کاربر</label>
+                <input
+                  type="email"
+                  dir="ltr"
+                  value={rEmail}
+                  onChange={(e) => setREmail(e.target.value)}
+                  placeholder="staff@example.com"
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#2E3C36] mb-1">نام نمایشی</label>
+                <input
+                  type="text"
+                  value={rName}
+                  onChange={(e) => setRName(e.target.value)}
+                  placeholder="مثلاً علی رضایی"
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm"
+                />
+              </div>
+              {rError && <p className="text-xs text-[#B91C1C]">{rError}</p>}
+              <button
+                type="submit"
+                className="btn-store-primary w-full min-h-[44px] rounded-xl text-white text-sm font-semibold cursor-pointer"
+              >
+                ثبت دسترسی
+              </button>
+            </form>
+          </div>
+
+          <div className="lg:col-span-7 space-y-4">
+            <div className="store-card rounded-3xl p-5">
+              <h3 className="text-sm font-bold text-[#14211C] mb-3">مدیران فروشگاه (Admin)</h3>
+              <div className="divide-y divide-[#EFEAE0] text-sm">
+                <div className="py-2.5 flex items-center justify-between gap-2">
+                  <div>
+                    <p className="font-semibold text-[#14211C]">مدیر ارشد سیستم</p>
+                    <p className="text-xs font-mono text-[#5B645E]">{BOOTSTRAPPED_ADMIN_EMAIL}</p>
+                  </div>
+                  <span className="text-xs font-semibold text-[#0B5D47]">ثابت</span>
+                </div>
+                {adminsList.map((a) => (
+                  <div key={a.uid} className="py-2.5 flex items-center justify-between gap-2">
+                    <div>
+                      <p className="font-semibold text-[#14211C]">{a.displayName}</p>
+                      <p className="text-xs font-mono text-[#5B645E]">{a.email}</p>
+                    </div>
+                    {isBootstrappedAdmin && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await revokeRoleInCloud('admins', a.uid, a.email);
+                          notify('دسترسی مدیر لغو شد.');
+                          await loadData();
+                        }}
+                        className="text-xs text-[#B91C1C] font-semibold cursor-pointer"
+                      >
+                        لغو دسترسی
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="store-card rounded-3xl p-5">
+              <h3 className="text-sm font-bold text-[#14211C] mb-3">فروشندگان / اپراتورها (Staff)</h3>
+              {staffList.length === 0 ? (
+                <p className="text-xs text-[#5B645E]">هنوز اپراتوری اضافه نشده است.</p>
+              ) : (
+                <div className="divide-y divide-[#EFEAE0] text-sm">
+                  {staffList.map((s) => (
+                    <div key={s.uid} className="py-2.5 flex items-center justify-between gap-2">
+                      <div>
+                        <p className="font-semibold text-[#14211C]">{s.displayName}</p>
+                        <p className="text-xs font-mono text-[#5B645E]">{s.email} · {s.uid}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await revokeRoleInCloud('staff', s.uid, s.email);
+                          notify('دسترسی فروشنده لغو شد.');
+                          await loadData();
+                        }}
+                        className="text-xs text-[#B91C1C] font-semibold cursor-pointer"
+                      >
+                        لغو دسترسی
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 5: Audit Logs & Store Settings */}
+      {subTab === 'audit' && isAdmin && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="lg:col-span-5 store-card rounded-3xl p-5">
+            <h2 className="text-base font-bold text-[#14211C]">تنظیمات پایانه و فروشگاه</h2>
+            <form onSubmit={handleSaveSettings} className="mt-4 space-y-3.5">
+              <div>
+                <label className="block text-xs font-semibold text-[#2E3C36] mb-1">نام فروشگاه</label>
+                <input
+                  type="text"
+                  value={sName}
+                  onChange={(e) => setSName(e.target.value)}
+                  className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-[#2E3C36] mb-1">شناسه پایانه</label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={sTerminal}
+                    onChange={(e) => setSTerminal(e.target.value)}
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm font-mono text-center"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#2E3C36] mb-1">درصد مالیات</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={30}
+                    value={sVatPercent}
+                    onChange={(e) => setSVatPercent(e.target.value)}
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm text-center tabular-nums"
+                  />
+                </div>
+              </div>
+              <div className="flex items-center justify-between text-xs text-[#2E3C36] pt-1">
+                <span>فعال بودن پیش‌فرض مالیات بر ارزش افزوده</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={sVatEnabled}
+                  onClick={() => setSVatEnabled((v) => !v)}
+                  className={`relative w-10 h-6 rounded-full transition-colors cursor-pointer ${sVatEnabled ? 'bg-[#0B5D47]' : 'bg-[#D6CEC0]'}`}
+                >
+                  <span className={`absolute top-1 w-4 h-4 rounded-full bg-white transition-all ${sVatEnabled ? 'left-1' : 'left-5'}`} />
+                </button>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#2E3C36] mb-1">متن پایین رسید دیجیتال</label>
+                <input
+                  type="text"
+                  value={sFooter}
+                  onChange={(e) => setSFooter(e.target.value)}
+                  className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={sSaving}
+                className="btn-store-primary w-full min-h-[44px] rounded-xl disabled:opacity-60 text-white text-sm font-bold cursor-pointer"
+              >
+                {sSaving ? 'در حال ذخیره...' : 'ذخیره تنظیمات'}
+              </button>
+            </form>
+          </div>
+
+          <div className="lg:col-span-7 store-card rounded-3xl p-5">
+            <div className="flex items-center justify-between mb-3">
+              <h2 className="text-base font-bold text-[#14211C]">لاگ حسابرسی و امنیت (غیرقابل تغییر)</h2>
+              <span className="text-xs text-[#5B645E] tabular-nums">{formatNumberFa(auditLogs.length)} رویداد</span>
+            </div>
+            {auditLogs.length === 0 ? (
+              <p className="text-sm text-[#5B645E] py-8 text-center">هنوز رویداد امنیتی ثبت نشده است.</p>
+            ) : (
+              <div className="divide-y divide-[#EFEAE0] max-h-[460px] overflow-y-auto">
+                {auditLogs.map((log) => (
+                  <div key={log.id} className="py-3 text-xs space-y-1">
+                    <p className="font-semibold text-[#14211C]">{log.summary}</p>
+                    <p className="text-[#5B645E]">
+                      {log.actorEmail} · {formatDateTimeFa(log.createdAtIso ?? new Date().toISOString())}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Add / Edit Product Modal */}
+      {showProductModal && (
+        <div className="fixed inset-0 z-50 bg-[#0B1C16]/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4" role="dialog" aria-modal="true">
+          <div className="bg-[#FAF7F2] w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl max-h-[92vh] overflow-y-auto border border-[#E6DFD3] shadow-2xl animate-pop-in">
+            <div className="px-5 py-4 border-b border-[#E6DFD3] flex items-center justify-between">
+              <h3 className="text-base font-bold text-[#14211C]">
+                {editingProduct ? 'ویرایش مشخصات کالا' : 'تعریف کالای جدید در دیتابیس'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowProductModal(false)}
+                className="min-h-[38px] min-w-[38px] rounded-xl hover:bg-[#FAF7F2] flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveProduct} className="p-5 space-y-3.5">
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs font-semibold text-[#2E3C36]">بارکد (یکتا) *</label>
+                  {!editingProduct && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const body = '626' + String(Math.floor(100000000 + Math.random() * 899999999));
+                        setPBarcode(body + String(computeEan13CheckDigit(body)));
+                      }}
+                      className="text-xs font-semibold text-[#0B5D47] cursor-pointer hover:underline"
+                    >
+                      تولید بارکد EAN-13
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="text"
+                  dir="ltr"
+                  disabled={Boolean(editingProduct)}
+                  value={pBarcode}
+                  onChange={(e) => setPBarcode(e.target.value)}
+                  className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] disabled:opacity-60 text-sm font-mono text-center"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#2E3C36] mb-1">نام کالا *</label>
+                <input
+                  type="text"
+                  value={pName}
+                  onChange={(e) => setPName(e.target.value)}
+                  placeholder="مثلاً شیر کم‌چرب استریل"
+                  className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] focus:border-[#0B5D47] focus:bg-white focus:outline-none text-sm"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-[#2E3C36] mb-1">برند *</label>
+                  <input
+                    type="text"
+                    value={pBrand}
+                    onChange={(e) => setPBrand(e.target.value)}
+                    placeholder="مثلاً کاله"
+                    className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#2E3C36] mb-1">دسته‌بندی *</label>
+                  <select
+                    value={pCategory}
+                    onChange={(e) => setPCategory(e.target.value as ProductCategory)}
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm"
+                  >
+                    {CATEGORIES.map((c) => (
+                      <option key={c} value={c}>{c}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-[#2E3C36] mb-1">قیمت (تومان) *</label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={pPrice}
+                    onChange={(e) => setPPrice(e.target.value)}
+                    placeholder="45000"
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#2E3C36] mb-1">موجودی انبار *</label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={pStock}
+                    onChange={(e) => setPStock(e.target.value)}
+                    placeholder="50"
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#2E3C36] mb-1">واحد / وزن *</label>
+                  <input
+                    type="text"
+                    value={pUnit}
+                    onChange={(e) => setPUnit(e.target.value)}
+                    placeholder="۱ لیتر"
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#2E3C36] mb-1">کد انبار / SKU (اختیاری)</label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={pSku}
+                  onChange={(e) => setPSku(e.target.value)}
+                  placeholder="SKU-1042"
+                  className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#2E3C36] mb-1">توضیحات کالا (اختیاری)</label>
+                <textarea
+                  rows={2}
+                  value={pDesc}
+                  onChange={(e) => setPDesc(e.target.value)}
+                  placeholder="توضیحات تکمیلی برای اپراتور..."
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm"
+                />
+              </div>
+
+              <div className="flex items-center justify-between text-xs text-[#2E3C36] pt-1">
+                <span>فعال و قابل اسکن توسط مشتریان در فروشگاه</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={pActive}
+                  onClick={() => setPActive((v) => !v)}
+                  className={`relative w-10 h-6 rounded-full transition-colors cursor-pointer ${pActive ? 'bg-[#0B5D47]' : 'bg-[#D6CEC0]'}`}
+                >
+                  <span className={`absolute top-1 w-4 h-4 rounded-full bg-white transition-all ${pActive ? 'left-1' : 'left-5'}`} />
+                </button>
+              </div>
+
+              {pError && (
+                <p className="text-xs text-[#B91C1C] bg-red-50 border border-red-200 rounded-xl px-3 py-2">{pError}</p>
+              )}
+
+              <div className="flex gap-2.5 pt-2">
+                <button
+                  type="submit"
+                  disabled={pSaving}
+                  className="btn-store-primary flex-1 min-h-[46px] rounded-xl disabled:opacity-60 text-white text-sm font-bold cursor-pointer"
+                >
+                  {pSaving ? 'در حال ذخیره...' : editingProduct ? 'ذخیره تغییرات' : 'ثبت کالا در دیتابیس'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowProductModal(false)}
+                  className="min-h-[46px] px-4 rounded-xl border border-[#E6DFD3] text-sm text-[#2E3C36] cursor-pointer"
+                >
+                  انصراف
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Promo Modal */}
+      {showPromoModal && (
+        <div className="fixed inset-0 z-50 bg-[#0B1C16]/60 backdrop-blur-sm flex items-center justify-center p-4" role="dialog" aria-modal="true">
+          <div className="bg-[#FAF7F2] w-full max-w-md rounded-3xl border border-[#E6DFD3] overflow-hidden shadow-2xl animate-pop-in">
+            <div className="px-5 py-4 border-b border-[#E6DFD3] flex items-center justify-between">
+              <h3 className="text-base font-bold text-[#14211C]">
+                {editingPromo ? 'ویرایش کد تخفیف' : 'تعریف کد تخفیف جدید'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowPromoModal(false)}
+                className="min-h-[36px] min-w-[36px] rounded-lg hover:bg-[#FAF7F2] flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleSavePromo} className="p-5 space-y-3.5">
+              <div>
+                <label className="block text-xs font-semibold text-[#2E3C36] mb-1">کد تخفیف (حروف بزرگ انگلیسی)</label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  disabled={Boolean(editingPromo)}
+                  value={prCode}
+                  onChange={(e) => setPrCode(e.target.value.toUpperCase())}
+                  placeholder="SPRING15"
+                  className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm font-mono text-center disabled:opacity-60"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-[#2E3C36] mb-1">نوع تخفیف</label>
+                  <select
+                    value={prType}
+                    onChange={(e) => setPrType(e.target.value as 'percent' | 'fixed')}
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm"
+                  >
+                    <option value="percent">درصدی (٪)</option>
+                    <option value="fixed">مبلغ ثابت (تومان)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#2E3C36] mb-1">مقدار</label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={prValue}
+                    onChange={(e) => setPrValue(e.target.value)}
+                    placeholder={prType === 'percent' ? '15' : '50000'}
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm tabular-nums"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#2E3C36] mb-1">عنوان نمایشی</label>
+                <input
+                  type="text"
+                  value={prLabel}
+                  onChange={(e) => setPrLabel(e.target.value)}
+                  placeholder="تخفیف جشنواره بهاره"
+                  className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#2E3C36] mb-1">حداقل مبلغ سبد خرید (تومان)</label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={prMinTotal}
+                  onChange={(e) => setPrMinTotal(e.target.value)}
+                  className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm tabular-nums"
+                />
+              </div>
+              <div className="flex items-center justify-between text-xs text-[#2E3C36]">
+                <span>وضعیت فعال</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={prActive}
+                  onClick={() => setPrActive((v) => !v)}
+                  className={`relative w-10 h-6 rounded-full cursor-pointer ${prActive ? 'bg-[#0B5D47]' : 'bg-[#D6CEC0]'}`}
+                >
+                  <span className={`absolute top-1 w-4 h-4 rounded-full bg-white transition-all ${prActive ? 'left-1' : 'left-5'}`} />
+                </button>
+              </div>
+              {prError && <p className="text-xs text-[#B91C1C]">{prError}</p>}
+              <button
+                type="submit"
+                className="btn-store-primary w-full min-h-[44px] rounded-xl text-white text-sm font-bold cursor-pointer"
+              >
+                ذخیره کد تخفیف
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Barcode Preview Modal */}
+      {barcodePreview && (
+        <div
+          className="fixed inset-0 z-50 bg-[#0B1C16]/65 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setBarcodePreview(null)}
+        >
+          <div
+            className="bg-[#FAF7F2] w-full max-w-sm rounded-3xl border border-[#E6DFD3] p-6 text-center space-y-4 shadow-2xl animate-pop-in"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-base font-bold text-[#14211C]">{barcodePreview.name}</h3>
+            <div className="py-4 px-3 rounded-xl border border-[#E6DFD3] flex items-center justify-center">
+              <BarcodeSvg code={barcodePreview.barcode} height={84} showLabel={true} />
+            </div>
+            <p className="text-xs text-[#5B645E] tabular-nums">
+              {formatToman(barcodePreview.price)} · موجودی: {formatNumberFa(barcodePreview.stock ?? 0)}
+            </p>
+            <button
+              type="button"
+              onClick={() => setBarcodePreview(null)}
+              className="w-full min-h-[42px] rounded-xl bg-[#14211C] text-white text-sm font-semibold cursor-pointer"
+            >
+              بستن
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

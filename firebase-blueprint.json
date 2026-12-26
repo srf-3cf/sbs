@@ -1,0 +1,454 @@
+{
+  "entities": {
+    "Product": {
+      "title": "Product",
+      "description": "Store inventory item scannable by barcode and managed by staff or admin.",
+      "type": "object",
+      "properties": {
+        "barcode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique barcode identifier matching the document ID."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Persian display name of the product."
+        },
+        "brand": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Product brand or manufacturer."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["لبنیات", "نوشیدنی", "خواربار", "تنقلات", "بهداشتی", "نان و صبحانه", "سایر"],
+          "description": "Store category."
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Unit weight, volume, or count label."
+        },
+        "price": {
+          "type": "number",
+          "description": "Unit price in Iranian Toman (1 to 1,000,000,000)."
+        },
+        "stock": {
+          "type": "number",
+          "description": "Available inventory quantity (0 to 1,000,000)."
+        },
+        "sku": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]*$",
+          "description": "Optional internal SKU code."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 400,
+          "description": "Optional item description."
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "Whether the item is active for public scanning."
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["barcode", "name", "brand", "category", "unit", "price", "stock", "isActive", "createdBy", "updatedBy", "createdAt", "updatedAt"]
+    },
+    "PromoCode": {
+      "title": "PromoCode",
+      "description": "Admin-managed discount code validated at checkout.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_\\-]+$"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["percent", "fixed"]
+        },
+        "value": {
+          "type": "number"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "minTotal": {
+          "type": "number"
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["code", "type", "value", "label", "minTotal", "isActive", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Receipt": {
+      "title": "Receipt",
+      "description": "Immutable digital purchase receipt linked to an authenticated buyer.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "ownerPhone": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "trackingCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 24,
+          "pattern": "^[0-9]+$"
+        },
+        "terminalId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32
+        },
+        "storeName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "itemCount": {
+          "type": "number"
+        },
+        "subtotal": {
+          "type": "number"
+        },
+        "discountCode": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "discountAmount": {
+          "type": "number"
+        },
+        "vatEnabled": {
+          "type": "boolean"
+        },
+        "vatAmount": {
+          "type": "number"
+        },
+        "total": {
+          "type": "number"
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["card", "wallet", "qr"]
+        },
+        "paymentLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "cardMasked": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "bankName": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "customerNote": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "status": {
+          "type": "string",
+          "enum": ["paid", "refunded"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "trackingCode", "terminalId", "storeName", "itemCount", "subtotal", "discountAmount", "vatEnabled", "vatAmount", "total", "paymentMethod", "paymentLabel", "status", "createdAt", "updatedAt"]
+    },
+    "ReceiptItem": {
+      "title": "ReceiptItem",
+      "description": "Immutable line item belonging to a parent receipt document.",
+      "type": "object",
+      "properties": {
+        "barcode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "brand": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "price": {
+          "type": "number"
+        },
+        "quantity": {
+          "type": "number"
+        },
+        "lineTotal": {
+          "type": "number"
+        }
+      },
+      "required": ["barcode", "name", "brand", "unit", "price", "quantity", "lineTotal"]
+    },
+    "RoleEntry": {
+      "title": "RoleEntry",
+      "description": "Trusted role assignment document for admins and staff.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 120
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "staff"]
+        },
+        "addedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "role", "addedBy", "createdAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Private PII and wallet state isolated per authenticated user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "phoneNumber": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "walletBalance": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "displayName", "walletBalance", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Append-only security audit log recording staff and admin changes.",
+      "type": "object",
+      "properties": {
+        "actorId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "actorEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 120
+        },
+        "action": {
+          "type": "string",
+          "enum": ["product_create", "product_update", "product_delete", "promo_create", "promo_update", "promo_delete", "receipt_refund", "role_grant", "role_revoke", "settings_update", "seed_catalog"]
+        },
+        "targetType": {
+          "type": "string",
+          "enum": ["product", "promo", "receipt", "role", "settings", "catalog"]
+        },
+        "targetId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["actorId", "actorEmail", "action", "targetType", "targetId", "summary", "createdAt"]
+    },
+    "StoreSettings": {
+      "title": "StoreSettings",
+      "description": "Store identity and checkout defaults managed by admin.",
+      "type": "object",
+      "properties": {
+        "storeName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "terminalId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "defaultVatEnabled": {
+          "type": "boolean"
+        },
+        "vatPercent": {
+          "type": "number"
+        },
+        "receiptFooter": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["storeName", "terminalId", "defaultVatEnabled", "vatPercent", "updatedBy", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/products/{barcode}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Central barcode-indexed store product catalog. Active items readable by shoppers; writes restricted to verified staff/admin."
+    },
+    "/promoCodes/{code}": {
+      "schema": { "$ref": "#/entities/PromoCode" },
+      "description": "Discount codes. Single active code lookup allowed; list/write restricted to admin."
+    },
+    "/receipts/{receiptId}": {
+      "schema": { "$ref": "#/entities/Receipt" },
+      "description": "Digital receipt ledger documents scoped strictly to owner or admin."
+    },
+    "/receipts/{receiptId}/items/{itemId}": {
+      "schema": { "$ref": "#/entities/ReceiptItem" },
+      "description": "Immutable receipt line items gated by parent receipt ownership."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/RoleEntry" },
+      "description": "Verified admin role registry managed solely by bootstrapped super admin."
+    },
+    "/staff/{uid}": {
+      "schema": { "$ref": "#/entities/RoleEntry" },
+      "description": "Verified staff role registry managed by admins."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Isolated PII and simulated wallet balance restricted strictly to owner or admin."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Append-only audit trail for staff and admin mutations."
+    },
+    "/storeSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/StoreSettings" },
+      "description": "Public store name/terminal config editable only by admin."
+    }
+  }
+}
