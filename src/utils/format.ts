@@ -80,13 +80,51 @@ export function detectIranianBank(cardInput: string): string | null {
   return BANK_PREFIXES[digits.slice(0, 6)] ?? 'کارت عضو شتاب';
 }
 
+function getPersianYyMmDd(date: Date): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US-u-ca-persian', {
+      year: '2-digit',
+      month: '2-digit',
+      day: '2-digit',
+      timeZone: 'Asia/Tehran',
+    }).formatToParts(date);
+    const y = parts.find((p) => p.type === 'year')?.value ?? '';
+    const m = parts.find((p) => p.type === 'month')?.value ?? '';
+    const d = parts.find((p) => p.type === 'day')?.value ?? '';
+    if (/^\d{2}$/.test(y) && /^\d{2}$/.test(m) && /^\d{2}$/.test(d)) {
+      return `${y}${m}${d}`;
+    }
+  } catch {
+    // Fallback below
+  }
+  const y = String(date.getFullYear()).slice(2);
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}${m}${d}`;
+}
+
 export function generateReceiptId(): string {
-  const now = new Date();
-  const y = String(now.getFullYear()).slice(2);
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
+  const yymmdd = getPersianYyMmDd(new Date());
   const rand = Math.floor(10000 + Math.random() * 89999);
-  return `SP-${y}${m}${d}-${rand}`;
+  return `SP-${yymmdd}-${rand}`;
+}
+
+export function formatReceiptNumber(
+  receipt: Pick<Receipt, 'id' | 'receiptNumber' | 'createdAt' | 'trackingCode'>
+): string {
+  if (receipt.receiptNumber && receipt.receiptNumber.trim()) {
+    return receipt.receiptNumber.trim();
+  }
+  if (!receipt.id.startsWith('rcp_')) {
+    return receipt.id;
+  }
+  const parsedDate = new Date(receipt.createdAt);
+  const yymmdd = getPersianYyMmDd(Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate);
+  const hexSeed = parseInt(receipt.id.replace(/^rcp_/, '').slice(0, 8), 16);
+  const fallbackSeed = Number(receipt.trackingCode.slice(-5)) || 0;
+  const seed = Number.isFinite(hexSeed) && hexSeed > 0 ? hexSeed : fallbackSeed;
+  const suffix = String((seed % 90000) + 10000);
+  return `SP-${yymmdd}-${suffix}`;
 }
 
 export function generateTrackingCode(): string {
@@ -94,9 +132,10 @@ export function generateTrackingCode(): string {
 }
 
 export function buildReceiptPlainText(receipt: Receipt): string {
+  const displayNo = formatReceiptNumber(receipt);
   const lines: string[] = [
     receipt.storeName,
-    `شماره رسید: ${receipt.id}`,
+    `شماره رسید: ${displayNo}`,
     `کد پیگیری: ${receipt.trackingCode}`,
     `تاریخ: ${formatDateTimeFa(receipt.createdAt)}`,
     '────────────────────────',
@@ -202,7 +241,8 @@ export function downloadReceiptAsPng(receipt: Receipt): void {
   ctx.direction = 'ltr';
   ctx.font = `500 16px ${fontMono}`;
   ctx.fillStyle = '#2E3C36';
-  ctx.fillText(`Receipt: ${receipt.id}   ·   Ref: ${receipt.trackingCode}`, width / 2, 186);
+  const displayNo = formatReceiptNumber(receipt);
+  ctx.fillText(`Receipt: ${displayNo}   ·   Ref: ${receipt.trackingCode}`, width / 2, 186);
 
   // Dashed divider
   const drawDashed = (y: number) => {
@@ -305,7 +345,7 @@ export function downloadReceiptAsPng(receipt: Receipt): void {
   ctx.fillText('از خرید شما سپاسگزاریم · پایانه ' + receipt.terminalId, width / 2, y);
 
   const link = document.createElement('a');
-  link.download = `receipt-${receipt.id}.png`;
+  link.download = `receipt-${displayNo}.png`;
   link.href = canvas.toDataURL('image/png');
   link.click();
 }

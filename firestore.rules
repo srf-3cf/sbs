@@ -77,7 +77,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'barcode', 'name', 'brand', 'category', 'unit',
           'price', 'stock', 'sku', 'description', 'isActive',
-          'createdBy', 'updatedBy', 'createdAt', 'updatedAt'
+          'lastReceiptId', 'createdBy', 'updatedBy', 'createdAt', 'updatedAt'
         ])
         && data.barcode is string && data.barcode == barcode && isValidBarcode(data.barcode)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
@@ -88,6 +88,7 @@ service cloud.firestore {
         && data.stock is number && data.stock >= 0 && data.stock <= 1000000
         && (!('sku' in data) || (data.sku is string && data.sku.size() <= 40 && data.sku.matches('^[a-zA-Z0-9_\\-]*$')))
         && (!('description' in data) || (data.description is string && data.description.size() <= 400))
+        && (!('lastReceiptId' in data) || isValidId(data.lastReceiptId))
         && data.isActive is bool
         && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128
         && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
@@ -126,13 +127,14 @@ service cloud.firestore {
           'status', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'id', 'requestId', 'ownerId', 'ownerEmail', 'ownerPhone', 'trackingCode', 'terminalId',
+          'id', 'receiptNumber', 'requestId', 'ownerId', 'ownerEmail', 'ownerPhone', 'trackingCode', 'terminalId',
           'storeName', 'itemCount', 'subtotal', 'discountCode',
           'discountAmount', 'vatEnabled', 'vatAmount', 'total',
           'paymentMethod', 'paymentLabel', 'cardMasked', 'bankName',
           'customerNote', 'status', 'createdAt', 'updatedAt'
         ])
         && data.id is string && data.id == receiptId && isValidId(data.id)
+        && (!('receiptNumber' in data) || (data.receiptNumber is string && data.receiptNumber.size() >= 6 && data.receiptNumber.size() <= 32 && data.receiptNumber.matches('^[A-Z0-9\\-]+$')))
         && (!('requestId' in data) || (data.requestId is string && data.requestId.size() >= 8 && data.requestId.size() <= 128))
         && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
         && (!('ownerEmail' in data) || (data.ownerEmail is string && data.ownerEmail.size() <= 120))
@@ -221,6 +223,65 @@ service cloud.firestore {
         && data.updatedAt is timestamp && data.updatedAt == request.time;
     }
 
+    function hasStoreSettings() {
+      return exists(/databases/$(database)/documents/storeSettings/general);
+    }
+
+    function storeSettingsData() {
+      return get(/databases/$(database)/documents/storeSettings/general).data;
+    }
+
+    function promoDocExists(code) {
+      return exists(/databases/$(database)/documents/promoCodes/$(code));
+    }
+
+    function promoDocData(code) {
+      return get(/databases/$(database)/documents/promoCodes/$(code)).data;
+    }
+
+    function isValidReceiptVat(data) {
+      return hasStoreSettings()
+        ? (
+            data.vatEnabled == storeSettingsData().defaultVatEnabled
+            && (data.vatEnabled
+              ? data.vatAmount == math.round(((data.subtotal - data.discountAmount) * storeSettingsData().vatPercent) / 100.0)
+              : data.vatAmount == 0)
+          )
+        : (
+            data.vatEnabled == true
+            && data.vatAmount == math.round(((data.subtotal - data.discountAmount) * 10) / 100.0)
+          );
+    }
+
+    function isValidReceiptPromo(data) {
+      return !('discountCode' in data)
+        ? data.discountAmount == 0
+        : (
+            isValidId(data.discountCode)
+            && promoDocExists(data.discountCode)
+            && promoDocData(data.discountCode).isActive == true
+            && data.subtotal >= promoDocData(data.discountCode).minTotal
+            && (
+              promoDocData(data.discountCode).type == 'percent'
+                ? data.discountAmount == math.round((data.subtotal * promoDocData(data.discountCode).value) / 100.0)
+                : data.discountAmount == (
+                    promoDocData(data.discountCode).value <= data.subtotal
+                      ? promoDocData(data.discountCode).value
+                      : data.subtotal
+                  )
+            )
+          );
+    }
+
+    function isValidWalletForReceipt(data) {
+      return data.paymentMethod != 'wallet'
+        || data.total == 0
+        || (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)/private/info)
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)/private/info).data.walletBalance >= data.total
+        );
+    }
+
     // ------------------------------------------------------------------
     // Products Collection (/products/{barcode})
     // ------------------------------------------------------------------
@@ -228,6 +289,7 @@ service cloud.firestore {
       allow get: if isValidBarcode(barcode) && (existing().isActive == true || isStaff());
       allow list: if resource.data.isActive == true || isStaff();
 
+      // Only admins may create products (defines initial price); staff can only adjust stock on existing products
       allow create: if isVerified()
         && isValidBarcode(barcode)
         && isValidProduct(incoming(), barcode)
@@ -235,9 +297,9 @@ service cloud.firestore {
         && incoming().updatedBy == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && isStaff();
+        && isAdmin();
 
-      allow update: if isVerified()
+      allow update: if isVerifiedUser()
         && isValidBarcode(barcode)
         && isValidProduct(incoming(), barcode)
         && incoming().createdBy == existing().createdBy
@@ -245,11 +307,45 @@ service cloud.firestore {
         && incoming().barcode == existing().barcode
         && incoming().updatedBy == request.auth.uid
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'brand', 'category', 'unit', 'price', 'stock',
-          'sku', 'description', 'isActive', 'updatedBy', 'updatedAt'
-        ])
-        && isStaff();
+        && (
+          // Atomic verified buyer checkout stock decrement bound to same-commit receipt + item
+          (
+            existing().isActive == true
+            && incoming().name == existing().name
+            && incoming().brand == existing().brand
+            && incoming().category == existing().category
+            && incoming().unit == existing().unit
+            && incoming().price == existing().price
+            && incoming().isActive == existing().isActive
+            && incoming().stock is number
+            && incoming().stock >= 0
+            && incoming().stock < existing().stock
+            && ('lastReceiptId' in incoming())
+            && isValidId(incoming().lastReceiptId)
+            && incoming().lastReceiptId.matches('^rcp_[a-f0-9]{32}$')
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'stock', 'lastReceiptId', 'updatedBy', 'updatedAt'
+            ])
+            && getAfter(/databases/$(database)/documents/receipts/$(incoming().lastReceiptId)).data.ownerId == request.auth.uid
+            && getAfter(/databases/$(database)/documents/receipts/$(incoming().lastReceiptId)).data.status == 'paid'
+            && getAfter(/databases/$(database)/documents/receipts/$(incoming().lastReceiptId)).data.createdAt == request.time
+            && getAfter(/databases/$(database)/documents/receipts/$(incoming().lastReceiptId)/items/$(barcode)).data.quantity == existing().stock - incoming().stock
+          )
+          || (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'brand', 'category', 'unit', 'price', 'stock',
+              'sku', 'description', 'isActive', 'lastReceiptId', 'updatedBy', 'updatedAt'
+            ])
+          )
+          || (
+            isStaff()
+            && incoming().price == existing().price
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'stock', 'updatedBy', 'updatedAt'
+            ])
+          )
+        );
 
       allow delete: if isVerified() && isValidBarcode(barcode) && isAdmin();
     }
@@ -295,19 +391,30 @@ service cloud.firestore {
         resource.data.ownerId == request.auth.uid || isAdmin()
       );
 
-      // Receipts must be created exclusively on the server via firebase-admin transaction
-      allow create: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(receiptId)
+        && receiptId.matches('^rcp_[a-f0-9]{32}$')
+        && isValidReceipt(incoming(), receiptId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().status == 'paid'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isValidReceiptPromo(incoming())
+        && isValidReceiptVat(incoming())
+        && isValidWalletForReceipt(incoming());
 
       allow update: if isVerified()
         && isValidId(receiptId)
-        && isValidReceipt(incoming(), receiptId)
         && isAdmin()
+        && isValidReceipt(incoming(), receiptId)
         && existing().status == 'paid'
         && incoming().status == 'refunded'
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
 
-      allow delete: if isVerified() && isValidId(receiptId) && isAdmin();
+      allow delete: if false;
 
       match /items/{itemId} {
         allow get: if isSignedIn() && isValidId(receiptId) && isValidBarcode(itemId) && (
@@ -319,8 +426,16 @@ service cloud.firestore {
           || isAdmin()
         );
 
-        // Receipt items must be created exclusively on the server alongside the receipt
-        allow create: if false;
+        allow create: if isVerifiedUser()
+          && isValidId(receiptId)
+          && receiptId.matches('^rcp_[a-f0-9]{32}$')
+          && isValidBarcode(itemId)
+          && isValidReceiptItem(incoming(), itemId)
+          && getAfter(/databases/$(database)/documents/receipts/$(receiptId)).data.ownerId == request.auth.uid
+          && getAfter(/databases/$(database)/documents/receipts/$(receiptId)).data.status == 'paid'
+          && getAfter(/databases/$(database)/documents/receipts/$(receiptId)).data.createdAt == request.time
+          && get(/databases/$(database)/documents/products/$(itemId)).data.isActive == true
+          && incoming().price == get(/databases/$(database)/documents/products/$(itemId)).data.price;
 
         allow update, delete: if false;
       }
@@ -378,7 +493,7 @@ service cloud.firestore {
     match /auditLogs/{logId} {
       allow get: if isValidId(logId) && isAdmin();
       allow list: if isAdmin();
-      allow create: if isVerified() && isValidId(logId) && isValidAuditLog(incoming()) && isStaff();
+      allow create: if isVerified() && isStaff() && isValidId(logId) && isValidAuditLog(incoming());
       allow update, delete: if false;
     }
 

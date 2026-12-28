@@ -85,7 +85,7 @@ export async function verifyScannedItem(params: {
       return {
         ok: false,
         unavailable: true,
-        error: 'پاسخ سرویس تشخیص تصویر طولانی شد. می‌توانید کالا را سریع از کاتالوگ اضافه کنید.',
+        error: 'پاسخ سرویس تشخیص تصویر طولانی شد. لطفاً دوباره عکس کالا را اسکن کنید.',
       };
     }
     return {

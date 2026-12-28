@@ -7,6 +7,7 @@ export interface ReceiptCaller {
   phone?: string;
   email?: string;
   emailVerified?: boolean;
+  idToken?: string;
 }
 
 export interface ReceiptDocSnapshot {
@@ -37,6 +38,7 @@ export interface ReceiptTx {
   getQuery(query: ReceiptQuery): Promise<ReceiptQuerySnapshot>;
   set(ref: ReceiptDocRef, data: Record<string, unknown>): void;
   update(ref: ReceiptDocRef, data: Record<string, unknown>): void;
+  delete(ref: ReceiptDocRef): void;
 }
 
 export interface ReceiptDbAdapter {
@@ -89,17 +91,60 @@ export function deriveIdempotentReceiptId(uid: string, requestId: string): strin
   return `rcp_${hash}`;
 }
 
+export function generateReceiptDisplayNumber(
+  receiptId: string,
+  trackingCode: string,
+  date: Date = new Date()
+): string {
+  let yymmdd = '';
+  try {
+    const parts = new Intl.DateTimeFormat('en-US-u-ca-persian', {
+      year: '2-digit',
+      month: '2-digit',
+      day: '2-digit',
+      timeZone: 'Asia/Tehran',
+    }).formatToParts(date);
+    const y = parts.find((p) => p.type === 'year')?.value ?? '';
+    const m = parts.find((p) => p.type === 'month')?.value ?? '';
+    const d = parts.find((p) => p.type === 'day')?.value ?? '';
+    if (/^\d{2}$/.test(y) && /^\d{2}$/.test(m) && /^\d{2}$/.test(d)) {
+      yymmdd = `${y}${m}${d}`;
+    }
+  } catch {
+    // Fallback to Gregorian YYMMDD below
+  }
+  if (!yymmdd) {
+    const y = String(date.getFullYear()).slice(2);
+    const m = String(date.getMonth() + 1).padStart(2, '0');
+    const d = String(date.getDate()).padStart(2, '0');
+    yymmdd = `${y}${m}${d}`;
+  }
+  const hexSeed = parseInt(receiptId.replace(/^rcp_/, '').slice(0, 8), 16);
+  const fallbackSeed = Number(trackingCode.slice(-5)) || 0;
+  const seed = Number.isFinite(hexSeed) && hexSeed > 0 ? hexSeed : fallbackSeed;
+  const suffix = String((seed % 90000) + 10000);
+  return `SP-${yymmdd}-${suffix}`;
+}
+
 export interface ReceiptRouterDeps {
-  db: ReceiptDbAdapter;
+  db?: ReceiptDbAdapter;
+  getDbForCaller?: (caller: ReceiptCaller) => ReceiptDbAdapter | null;
   resolveCaller: (req: Request) => Promise<ReceiptCaller | null>;
   bootstrappedAdminEmail: string;
+  maxDistinctItems?: number;
 }
 
 export function createReceiptRouter(deps: ReceiptRouterDeps): Router {
-  const { db, resolveCaller, bootstrappedAdminEmail } = deps;
+  const { bootstrappedAdminEmail } = deps;
   const router = express.Router();
 
+  function resolveDb(caller: ReceiptCaller): ReceiptDbAdapter | null {
+    if (deps.getDbForCaller) return deps.getDbForCaller(caller);
+    return deps.db ?? null;
+  }
+
   function formatReceiptResponse(
+    activeDb: ReceiptDbAdapter,
     data: Record<string, unknown>,
     items: Array<{
       quantity: number;
@@ -113,16 +158,25 @@ export function createReceiptRouter(deps: ReceiptRouterDeps): Router {
       };
     }> = []
   ) {
+    const idStr = String(data.id);
+    const trackingStr = String(data.trackingCode);
+    const createdAtIso = activeDb.toIsoString(data.createdAt);
+    const receiptNumber =
+      typeof data.receiptNumber === 'string' && data.receiptNumber.trim()
+        ? data.receiptNumber.trim()
+        : generateReceiptDisplayNumber(idStr, trackingStr, new Date(createdAtIso));
+
     return {
-      id: String(data.id),
+      id: idStr,
+      receiptNumber,
       requestId: typeof data.requestId === 'string' ? data.requestId : undefined,
       ownerId: typeof data.ownerId === 'string' ? data.ownerId : undefined,
       ownerEmail: typeof data.ownerEmail === 'string' ? data.ownerEmail : undefined,
       ownerPhone: typeof data.ownerPhone === 'string' ? data.ownerPhone : undefined,
-      trackingCode: String(data.trackingCode),
+      trackingCode: trackingStr,
       terminalId: String(data.terminalId),
       storeName: String(data.storeName),
-      createdAt: db.toIsoString(data.createdAt),
+      createdAt: createdAtIso,
       itemCount:
         typeof data.itemCount === 'number' && Number.isFinite(data.itemCount)
           ? data.itemCount
@@ -159,9 +213,9 @@ export function createReceiptRouter(deps: ReceiptRouterDeps): Router {
     };
   }
 
-  // Fetch authenticated buyer's Firestore receipts (for both Google and phone-OTP users)
+  // Fetch authenticated buyer's Firestore receipts
   router.get('/api/receipts', async (req: Request, res: Response) => {
-    const caller = await resolveCaller(req);
+    const caller = await deps.resolveCaller(req);
     if (!caller) {
       res.status(401).json({ ok: false, error: 'نشست کاربری نامعتبر یا منقضی شده است.' });
       return;
@@ -171,19 +225,29 @@ export function createReceiptRouter(deps: ReceiptRouterDeps): Router {
       return;
     }
 
+    const db = resolveDb(caller);
+    if (!db) {
+      res.status(403).json({
+        ok: false,
+        code: 'GOOGLE_AUTH_REQUIRED',
+        error: 'برای دریافت رسیدهای ابری، لطفاً با حساب گوگل خود وارد شوید.',
+      });
+      return;
+    }
+
     try {
       const docs = await db.queryCollection('receipts', 'ownerId', caller.uid, 50);
       const receipts = docs
-        .map((d) => formatReceiptResponse(d.data() || {}))
+        .map((d) => formatReceiptResponse(db, d.data() || {}))
         .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
 
       res.json({ ok: true, receipts });
     } catch (err) {
       console.error('GET /api/receipts error:', err);
       if (isFirestoreCredentialOrIamError(err)) {
-        res.status(503).json({
+        res.status(403).json({
           ok: false,
-          error: 'دسترسی سرور به Firestore پیکربندی نشده است (نیاز به نقش IAM roles/datastore.user).',
+          error: 'دسترسی خواندن رسیدها در Firestore مجاز نیست.',
         });
         return;
       }
@@ -193,13 +257,23 @@ export function createReceiptRouter(deps: ReceiptRouterDeps): Router {
 
   // Fetch line items for a specific receipt owned by the authenticated caller (or admin)
   router.get('/api/receipts/:receiptId/items', async (req: Request, res: Response) => {
-    const caller = await resolveCaller(req);
+    const caller = await deps.resolveCaller(req);
     if (!caller) {
       res.status(401).json({ ok: false, error: 'نشست کاربری نامعتبر یا منقضی شده است.' });
       return;
     }
     if (caller.authType === 'firebase' && !caller.emailVerified && !caller.phone) {
       res.status(403).json({ ok: false, error: 'حساب کاربری باید تأیید شده باشد.' });
+      return;
+    }
+
+    const db = resolveDb(caller);
+    if (!db) {
+      res.status(403).json({
+        ok: false,
+        code: 'GOOGLE_AUTH_REQUIRED',
+        error: 'برای مشاهده جزئیات رسید، لطفاً با حساب گوگل وارد شوید.',
+      });
       return;
     }
 
@@ -237,9 +311,9 @@ export function createReceiptRouter(deps: ReceiptRouterDeps): Router {
     } catch (err) {
       console.error('GET /api/receipts/:receiptId/items error:', err);
       if (isFirestoreCredentialOrIamError(err)) {
-        res.status(503).json({
+        res.status(403).json({
           ok: false,
-          error: 'دسترسی سرور به Firestore پیکربندی نشده است.',
+          error: 'دسترسی مشاهده اقلام این رسید در Firestore مجاز نیست.',
         });
         return;
       }
@@ -247,11 +321,11 @@ export function createReceiptRouter(deps: ReceiptRouterDeps): Router {
     }
   });
 
-  // Authoritative transactional checkout endpoint for BOTH Google and phone-OTP users.
+  // Authoritative transactional checkout endpoint
   // Reads ONLY { requestId, items: [{ barcode, quantity }], discountCode, paymentMethod }.
   // Any client-supplied pricing/total/vatEnabled/owner fields are strictly ignored.
   router.post('/api/receipts', async (req: Request, res: Response) => {
-    const caller = await resolveCaller(req);
+    const caller = await deps.resolveCaller(req);
     if (!caller) {
       res.status(401).json({
         ok: false,
@@ -263,6 +337,16 @@ export function createReceiptRouter(deps: ReceiptRouterDeps): Router {
       res.status(403).json({
         ok: false,
         error: 'حساب گوگل شما باید تأیید شده باشد.',
+      });
+      return;
+    }
+
+    const db = resolveDb(caller);
+    if (!db) {
+      res.status(403).json({
+        ok: false,
+        code: 'GOOGLE_AUTH_REQUIRED',
+        error: 'برای ثبت خرید و صدور رسید ابری، لطفاً با حساب گوگل وارد شوید.',
       });
       return;
     }
@@ -342,6 +426,13 @@ export function createReceiptRouter(deps: ReceiptRouterDeps): Router {
     }
 
     const orderedBarcodes = Array.from(qtyByBarcode.keys());
+    if (deps.maxDistinctItems && orderedBarcodes.length > deps.maxDistinctItems) {
+      res.status(400).json({
+        ok: false,
+        error: `در هر تراکنش حداکثر ${deps.maxDistinctItems} قلم کالای متفاوت قابل ثبت است. لطفاً سبد را در دو مرحله تسویه کنید.`,
+      });
+      return;
+    }
     const receiptId = deriveIdempotentReceiptId(caller.uid, requestId);
 
     try {
@@ -370,7 +461,7 @@ export function createReceiptRouter(deps: ReceiptRouterDeps): Router {
               : undefined;
           return {
             deduplicated: true,
-            receipt: formatReceiptResponse(existingData, existingItems),
+            receipt: formatReceiptResponse(db, existingData, existingItems),
             walletBalance:
               currentWallet !== undefined && Number.isFinite(currentWallet)
                 ? Math.max(0, Math.round(currentWallet))
@@ -537,17 +628,19 @@ export function createReceiptRouter(deps: ReceiptRouterDeps): Router {
 
         // Phase 3: Atomic writes (decrement product stocks, deduct wallet balance, save receipt & items)
         const trackingCode = generateServerTrackingCode();
+        const receiptNumber = generateReceiptDisplayNumber(receiptId, trackingCode);
         const nowTs = db.now();
 
         for (const line of verifiedLines) {
           tx.update(line.ref, {
             stock: line.currentStock - line.quantity,
+            lastReceiptId: receiptId,
             updatedAt: nowTs,
             updatedBy: caller.uid,
           });
         }
 
-        if (walletRef && shouldUpdateWalletDoc && nextWalletBalance !== undefined) {
+        if (walletRef && shouldUpdateWalletDoc && nextWalletBalance !== undefined && total > 0) {
           tx.update(walletRef, {
             walletBalance: nextWalletBalance,
             updatedAt: nowTs,
@@ -556,6 +649,7 @@ export function createReceiptRouter(deps: ReceiptRouterDeps): Router {
 
         const receiptDocData: Record<string, unknown> = {
           id: receiptId,
+          receiptNumber,
           requestId,
           ownerId: caller.uid,
           trackingCode,
@@ -605,7 +699,7 @@ export function createReceiptRouter(deps: ReceiptRouterDeps): Router {
 
         return {
           deduplicated: false,
-          receipt: formatReceiptResponse(receiptDocData, responseItems),
+          receipt: formatReceiptResponse(db, receiptDocData, responseItems),
           walletBalance: nextWalletBalance,
         };
       });
@@ -623,10 +717,10 @@ export function createReceiptRouter(deps: ReceiptRouterDeps): Router {
       }
       console.error('POST /api/receipts transaction error:', err);
       if (isFirestoreCredentialOrIamError(err)) {
-        res.status(503).json({
+        res.status(403).json({
           ok: false,
           error:
-            'سرویس سرور دسترسی نوشتن به Firestore را ندارد (نیاز به نقش IAM roles/datastore.user برای سرویس‌اکانت سرور).',
+            'دسترسی ثبت تراکنش توسط قوانین Firestore رد شد. مطمئن شوید قوانین به‌روزرسانی شده‌اند و کالاها معتبر و دارای موجودی هستند.',
         });
         return;
       }

@@ -1,17 +1,12 @@
 import {
   collection,
-  deleteDoc,
   doc,
   getDoc,
   getDocs,
   limit,
   query,
-  serverTimestamp,
-  setDoc,
   Timestamp,
-  updateDoc,
   where,
-  writeBatch,
 } from 'firebase/firestore';
 import {
   activateFirestoreRestBridge,
@@ -23,13 +18,7 @@ import {
   OperationType,
   shouldUseFirestoreRestBridge,
 } from '../lib/firebase';
-import {
-  REST_SERVER_TIMESTAMP,
-  restCommitWrites,
-  restGetDoc,
-  restRunQuery,
-  type RestWriteInput,
-} from './firestoreRest';
+import { restGetDoc, restRunQuery } from './firestoreRest';
 import { DEFAULT_PRODUCTS, PROMO_CODES, STORE_NAME, TERMINAL_ID } from '../data/products';
 import type {
   AuditLog,
@@ -88,6 +77,30 @@ async function runWithFirestoreFallback<T>(
   }
 }
 
+async function callAdminApi<T extends { ok: boolean; error?: string }>(
+  path: string,
+  options: { method: 'POST' | 'PATCH' | 'PUT' | 'DELETE'; body?: unknown }
+): Promise<T> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) {
+    throw new Error('برای انجام این عملیات باید با حساب گوگل تأییدشده وارد شوید.');
+  }
+  const idToken = await user.getIdToken();
+  const res = await fetch(path, {
+    method: options.method,
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+  const payload = (await res.json().catch(() => ({ ok: false }))) as T;
+  if (!res.ok || !payload.ok) {
+    throw new Error(payload.error || 'اجرای عملیات در سرور ناموفق بود.');
+  }
+  return payload;
+}
+
 export function validateProductInput(input: {
   barcode: string;
   name: string;
@@ -130,49 +143,8 @@ export function validateProductInput(input: {
   return null;
 }
 
-async function appendAuditLog(
-  action: AuditLog['action'],
-  targetType: AuditLog['targetType'],
-  targetId: string,
-  summary: string
-): Promise<void> {
-  const user = auth.currentUser;
-  if (!user || !user.emailVerified) return;
-  const logId = `log_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
-  const path = `auditLogs/${logId}`;
-  const baseFields = {
-    actorId: user.uid,
-    actorEmail: (user.email ?? 'unknown@local').slice(0, 120),
-    action,
-    targetType,
-    targetId: targetId.slice(0, 128),
-    summary: summary.slice(0, 240),
-  };
-
-  await runWithFirestoreFallback(
-    OperationType.CREATE,
-    path,
-    () =>
-      setDoc(doc(db, 'auditLogs', logId), {
-        ...baseFields,
-        createdAt: serverTimestamp(),
-      }),
-    () =>
-      restCommitWrites([
-        {
-          type: 'set',
-          path,
-          data: {
-            ...baseFields,
-            createdAt: REST_SERVER_TIMESTAMP,
-          },
-        },
-      ])
-  );
-}
-
 // ---------------------------------------------------------------------------
-// Products CRUD
+// Products Reads + Server-side Mutations (audit-logged server-side)
 // ---------------------------------------------------------------------------
 export async function fetchActiveProducts(): Promise<Product[]> {
   const path = 'products';
@@ -183,7 +155,7 @@ export async function fetchActiveProducts(): Promise<Product[]> {
       const q = query(
         collection(db, path),
         where('isActive', '==', true),
-        limit(200)
+        limit(300)
       );
       const snap = await getDocs(q);
       return snap.docs.map((d) => d.data() as Product);
@@ -194,7 +166,7 @@ export async function fetchActiveProducts(): Promise<Product[]> {
         whereField: 'isActive',
         whereOp: 'EQUAL',
         whereValue: true,
-        limitCount: 200,
+        limitCount: 300,
       });
       return docs.map((d) => d.data as unknown as Product);
     }
@@ -234,242 +206,118 @@ export async function saveProductToCloud(
     description?: string;
     isActive: boolean;
   },
-  isEdit: boolean
+  isEdit: boolean,
+  stockOnly = false
 ): Promise<void> {
-  const user = auth.currentUser;
-  if (!user || !user.emailVerified) {
-    throw new Error('برای ثبت یا ویرایش کالا باید با حساب تأییدشده وارد شوید.');
+  const bc = product.barcode.trim();
+  if (isEdit && stockOnly) {
+    const stock = Math.round(Number(product.stock));
+    if (!Number.isFinite(stock) || stock < 0 || stock > 1_000_000) {
+      throw new Error('موجودی انبار باید عددی بین ۰ تا ۱٬۰۰۰٬۰۰۰ باشد.');
+    }
+    await callAdminApi(`/api/admin/products/${encodeURIComponent(bc)}`, {
+      method: 'PATCH',
+      body: { stock },
+    });
+    return;
   }
+
   const validationError = validateProductInput(product);
   if (validationError) throw new Error(validationError);
 
-  const bc = product.barcode.trim();
-  const path = `products/${bc}`;
-  const cleanSku = product.sku?.trim() ?? '';
-  const cleanDesc = product.description?.trim() ?? '';
-  const commonFields = {
+  const cleanPayload = {
+    barcode: bc,
     name: product.name.trim().slice(0, 120),
     brand: product.brand.trim().slice(0, 80),
     category: product.category,
     unit: product.unit.trim().slice(0, 40),
     price: Math.round(product.price),
     stock: Math.round(product.stock),
-    sku: cleanSku.slice(0, 40),
-    description: cleanDesc.slice(0, 400),
+    sku: (product.sku?.trim() ?? '').slice(0, 40),
+    description: (product.description?.trim() ?? '').slice(0, 400),
     isActive: Boolean(product.isActive),
-    updatedBy: user.uid,
   };
 
   if (isEdit) {
-    await runWithFirestoreFallback(
-      OperationType.UPDATE,
-      path,
-      () =>
-        updateDoc(doc(db, 'products', bc), {
-          ...commonFields,
-          updatedAt: serverTimestamp(),
-        }),
-      () =>
-        restCommitWrites([
-          {
-            type: 'update',
-            path,
-            data: {
-              ...commonFields,
-              updatedAt: REST_SERVER_TIMESTAMP,
-            },
-          },
-        ])
-    );
-    await appendAuditLog(
-      'product_update',
-      'product',
-      bc,
-      `ویرایش کالا: ${product.name.trim()} (${product.price} تومان)`
-    );
+    await callAdminApi(`/api/admin/products/${encodeURIComponent(bc)}`, {
+      method: 'PATCH',
+      body: cleanPayload,
+    });
   } else {
-    await runWithFirestoreFallback(
-      OperationType.CREATE,
-      path,
-      () =>
-        setDoc(doc(db, 'products', bc), {
-          barcode: bc,
-          ...commonFields,
-          createdBy: user.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }),
-      () =>
-        restCommitWrites([
-          {
-            type: 'set',
-            path,
-            data: {
-              barcode: bc,
-              ...commonFields,
-              createdBy: user.uid,
-              createdAt: REST_SERVER_TIMESTAMP,
-              updatedAt: REST_SERVER_TIMESTAMP,
-            },
-          },
-        ])
-    );
-    await appendAuditLog(
-      'product_create',
-      'product',
-      bc,
-      `تعریف کالای جدید: ${product.name.trim()} (${product.price} تومان)`
-    );
+    await callAdminApi('/api/admin/products', {
+      method: 'POST',
+      body: cleanPayload,
+    });
   }
 }
 
-export async function deleteProductFromCloud(barcode: string, productName: string): Promise<void> {
-  const path = `products/${barcode}`;
-  await runWithFirestoreFallback(
-    OperationType.DELETE,
-    path,
-    () => deleteDoc(doc(db, 'products', barcode)),
-    () => restCommitWrites([{ type: 'delete', path }])
-  );
-  await appendAuditLog('product_delete', 'product', barcode, `حذف کالا: ${productName}`);
+export async function bulkImportProductsToCloud(
+  items: Array<{
+    barcode: string;
+    name: string;
+    brand: string;
+    category: ProductCategory;
+    unit: string;
+    price: number;
+    stock: number;
+    sku?: string;
+    description?: string;
+    isActive: boolean;
+  }>
+): Promise<{ createdCount: number; updatedCount: number; totalProcessed: number }> {
+  const res = await callAdminApi<{
+    ok: boolean;
+    createdCount: number;
+    updatedCount: number;
+    totalProcessed: number;
+    error?: string;
+  }>('/api/admin/products/bulk', {
+    method: 'POST',
+    body: { items },
+  });
+  return {
+    createdCount: res.createdCount,
+    updatedCount: res.updatedCount,
+    totalProcessed: res.totalProcessed,
+  };
+}
+
+export async function deleteProductFromCloud(barcode: string, _productName?: string): Promise<void> {
+  await callAdminApi(`/api/admin/products/${encodeURIComponent(barcode.trim())}`, {
+    method: 'DELETE',
+  });
 }
 
 export async function seedInitialCatalogToCloud(): Promise<number> {
-  const user = auth.currentUser;
-  if (!user || !user.emailVerified) {
-    throw new Error('ابتدا با حساب مدیر وارد شوید.');
-  }
-
-  await runWithFirestoreFallback(
-    OperationType.WRITE,
-    'products',
-    async () => {
-      const batch = writeBatch(db);
-      DEFAULT_PRODUCTS.forEach((p) => {
-        batch.set(
-          doc(db, 'products', p.barcode),
-          {
-            barcode: p.barcode,
-            name: p.name,
-            brand: p.brand,
-            category: p.category,
-            unit: p.unit,
-            price: p.price,
-            stock: 50,
-            sku: `SKU-${p.barcode.slice(-5)}`,
-            description: '',
-            isActive: true,
-            createdBy: user.uid,
-            updatedBy: user.uid,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          },
-          { merge: false }
-        );
-      });
-
-      PROMO_CODES.forEach((promo) => {
-        batch.set(
-          doc(db, 'promoCodes', promo.code),
-          {
-            code: promo.code,
-            type: promo.type,
-            value: promo.value,
-            label: promo.label,
-            minTotal: promo.minTotal,
-            isActive: true,
-            createdBy: user.uid,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          },
-          { merge: false }
-        );
-      });
-
-      batch.set(
-        doc(db, 'storeSettings', 'general'),
-        {
+  const res = await callAdminApi<{ ok: boolean; count: number; error?: string }>(
+    '/api/admin/seed-catalog',
+    {
+      method: 'POST',
+      body: {
+        products: DEFAULT_PRODUCTS.map((p) => ({
+          barcode: p.barcode,
+          name: p.name,
+          brand: p.brand,
+          category: p.category,
+          unit: p.unit,
+          price: p.price,
+          stock: 50,
+          sku: `SKU-${p.barcode.slice(-5)}`,
+          description: '',
+          isActive: true,
+        })),
+        promos: PROMO_CODES,
+        storeSettings: {
           storeName: STORE_NAME,
           terminalId: TERMINAL_ID,
           defaultVatEnabled: true,
           vatPercent: 10,
           receiptFooter: 'از خرید شما سپاسگزاریم.',
-          updatedBy: user.uid,
-          updatedAt: serverTimestamp(),
         },
-        { merge: false }
-      );
-
-      await batch.commit();
-    },
-    async () => {
-      const writes: RestWriteInput[] = [];
-      DEFAULT_PRODUCTS.forEach((p) => {
-        writes.push({
-          type: 'set',
-          path: `products/${p.barcode}`,
-          data: {
-            barcode: p.barcode,
-            name: p.name,
-            brand: p.brand,
-            category: p.category,
-            unit: p.unit,
-            price: p.price,
-            stock: 50,
-            sku: `SKU-${p.barcode.slice(-5)}`,
-            description: '',
-            isActive: true,
-            createdBy: user.uid,
-            updatedBy: user.uid,
-            createdAt: REST_SERVER_TIMESTAMP,
-            updatedAt: REST_SERVER_TIMESTAMP,
-          },
-        });
-      });
-
-      PROMO_CODES.forEach((promo) => {
-        writes.push({
-          type: 'set',
-          path: `promoCodes/${promo.code}`,
-          data: {
-            code: promo.code,
-            type: promo.type,
-            value: promo.value,
-            label: promo.label,
-            minTotal: promo.minTotal,
-            isActive: true,
-            createdBy: user.uid,
-            createdAt: REST_SERVER_TIMESTAMP,
-            updatedAt: REST_SERVER_TIMESTAMP,
-          },
-        });
-      });
-
-      writes.push({
-        type: 'set',
-        path: 'storeSettings/general',
-        data: {
-          storeName: STORE_NAME,
-          terminalId: TERMINAL_ID,
-          defaultVatEnabled: true,
-          vatPercent: 10,
-          receiptFooter: 'از خرید شما سپاسگزاریم.',
-          updatedBy: user.uid,
-          updatedAt: REST_SERVER_TIMESTAMP,
-        },
-      });
-
-      await restCommitWrites(writes);
+      },
     }
   );
-
-  await appendAuditLog(
-    'seed_catalog',
-    'catalog',
-    'initial',
-    `بارگذاری اولیه ${DEFAULT_PRODUCTS.length} کالا و ${PROMO_CODES.length} کد تخفیف`
-  );
-  return DEFAULT_PRODUCTS.length;
+  return res.count;
 }
 
 // ---------------------------------------------------------------------------
@@ -537,8 +385,6 @@ export async function savePromoCodeToCloud(
   },
   isEdit: boolean
 ): Promise<void> {
-  const user = auth.currentUser;
-  if (!user || !user.emailVerified) throw new Error('نیاز به ورود مدیر است.');
   const code = promo.code.trim().toUpperCase();
   if (code.length < 2 || code.length > 32 || !PROMO_REGEX.test(code)) {
     throw new Error('کد تخفیف باید ۲ تا ۳۲ کاراکتر بزرگ انگلیسی، عدد، - یا _ باشد.');
@@ -550,81 +396,28 @@ export async function savePromoCodeToCloud(
     throw new Error('مبلغ تخفیف ثابت معتبر نیست.');
   }
 
-  const path = `promoCodes/${code}`;
-  const mutableFields = {
-    type: promo.type,
-    value: Math.round(promo.value),
-    label: promo.label.trim().slice(0, 80),
-    minTotal: Math.max(0, Math.round(promo.minTotal)),
-    isActive: Boolean(promo.isActive),
-  };
-
-  if (isEdit) {
-    await runWithFirestoreFallback(
-      OperationType.UPDATE,
-      path,
-      () =>
-        updateDoc(doc(db, 'promoCodes', code), {
-          ...mutableFields,
-          updatedAt: serverTimestamp(),
-        }),
-      () =>
-        restCommitWrites([
-          {
-            type: 'update',
-            path,
-            data: {
-              ...mutableFields,
-              updatedAt: REST_SERVER_TIMESTAMP,
-            },
-          },
-        ])
-    );
-    await appendAuditLog('promo_update', 'promo', code, `ویرایش کد تخفیف ${code}`);
-  } else {
-    await runWithFirestoreFallback(
-      OperationType.CREATE,
-      path,
-      () =>
-        setDoc(doc(db, 'promoCodes', code), {
-          code,
-          ...mutableFields,
-          createdBy: user.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }),
-      () =>
-        restCommitWrites([
-          {
-            type: 'set',
-            path,
-            data: {
-              code,
-              ...mutableFields,
-              createdBy: user.uid,
-              createdAt: REST_SERVER_TIMESTAMP,
-              updatedAt: REST_SERVER_TIMESTAMP,
-            },
-          },
-        ])
-    );
-    await appendAuditLog('promo_create', 'promo', code, `ایجاد کد تخفیف ${code}`);
-  }
+  await callAdminApi('/api/admin/promos', {
+    method: 'POST',
+    body: {
+      code,
+      type: promo.type,
+      value: Math.round(promo.value),
+      label: promo.label.trim().slice(0, 80),
+      minTotal: Math.max(0, Math.round(promo.minTotal)),
+      isActive: Boolean(promo.isActive),
+      isEdit,
+    },
+  });
 }
 
 export async function deletePromoCodeFromCloud(code: string): Promise<void> {
-  const path = `promoCodes/${code}`;
-  await runWithFirestoreFallback(
-    OperationType.DELETE,
-    path,
-    () => deleteDoc(doc(db, 'promoCodes', code)),
-    () => restCommitWrites([{ type: 'delete', path }])
-  );
-  await appendAuditLog('promo_delete', 'promo', code, `حذف کد تخفیف ${code}`);
+  await callAdminApi(`/api/admin/promos/${encodeURIComponent(code.trim().toUpperCase())}`, {
+    method: 'DELETE',
+  });
 }
 
 // ---------------------------------------------------------------------------
-// Receipts (Read-only on client; creation handled transactionally on server)
+// Receipts (Read-only on client; creation & refunds handled transactionally on server)
 // ---------------------------------------------------------------------------
 
 export async function fetchReceiptItems(receiptId: string): Promise<CartItem[]> {
@@ -662,6 +455,7 @@ export async function fetchReceiptItems(receiptId: string): Promise<CartItem[]> 
 function mapReceiptDoc(data: Record<string, unknown>): Receipt {
   return {
     id: String(data.id),
+    receiptNumber: data.receiptNumber ? String(data.receiptNumber) : undefined,
     ownerId: data.ownerId ? String(data.ownerId) : undefined,
     ownerEmail: data.ownerEmail ? String(data.ownerEmail) : undefined,
     ownerPhone: data.ownerPhone ? String(data.ownerPhone) : undefined,
@@ -735,33 +529,25 @@ export async function fetchAllReceiptsForAdmin(): Promise<Receipt[]> {
   );
 }
 
-export async function refundReceiptInCloud(receiptId: string): Promise<void> {
-  const path = `receipts/${receiptId}`;
-  await runWithFirestoreFallback(
-    OperationType.UPDATE,
-    path,
-    () =>
-      updateDoc(doc(db, 'receipts', receiptId), {
-        status: 'refunded',
-        updatedAt: serverTimestamp(),
-      }),
-    () =>
-      restCommitWrites([
-        {
-          type: 'update',
-          path,
-          data: {
-            status: 'refunded',
-            updatedAt: REST_SERVER_TIMESTAMP,
-          },
-        },
-      ])
-  );
-  await appendAuditLog('receipt_refund', 'receipt', receiptId, `ثبت مرجوعی برای رسید ${receiptId}`);
+export async function refundReceiptInCloud(
+  receiptId: string
+): Promise<{ restoredUnits: number; walletRefundedAmount: number }> {
+  const res = await callAdminApi<{
+    ok: boolean;
+    restoredUnits: number;
+    walletRefundedAmount: number;
+    error?: string;
+  }>(`/api/admin/receipts/${encodeURIComponent(receiptId.trim())}/refund`, {
+    method: 'POST',
+  });
+  return {
+    restoredUnits: res.restoredUnits ?? 0,
+    walletRefundedAmount: res.walletRefundedAmount ?? 0,
+  };
 }
 
 // ---------------------------------------------------------------------------
-// Roles (Admins & Staff)
+// Roles (Admins & Staff) - server-side mutations with Audit Logs
 // ---------------------------------------------------------------------------
 export async function fetchRolesCollection(collectionName: 'admins' | 'staff'): Promise<RoleEntry[]> {
   return runWithFirestoreFallback(
@@ -782,65 +568,34 @@ export async function grantRoleInCloud(
   collectionName: 'admins' | 'staff',
   entry: { uid: string; email: string; displayName: string }
 ): Promise<void> {
-  const user = auth.currentUser;
-  if (!user || !user.emailVerified) throw new Error('نیاز به ورود مدیر است.');
   const uid = entry.uid.trim();
   if (!ID_REGEX.test(uid)) throw new Error('شناسه UID کاربر معتبر نیست.');
-  const role: 'admin' | 'staff' = collectionName === 'admins' ? 'admin' : 'staff';
-  const path = `${collectionName}/${uid}`;
-  const baseFields = {
-    uid,
-    email: entry.email.trim().slice(0, 120),
-    displayName: entry.displayName.trim().slice(0, 80),
-    role,
-    addedBy: user.uid,
-  };
-
-  await runWithFirestoreFallback(
-    OperationType.CREATE,
-    path,
-    () =>
-      setDoc(doc(db, collectionName, uid), {
-        ...baseFields,
-        createdAt: serverTimestamp(),
-      }),
-    () =>
-      restCommitWrites([
-        {
-          type: 'set',
-          path,
-          data: {
-            ...baseFields,
-            createdAt: REST_SERVER_TIMESTAMP,
-          },
-        },
-      ])
-  );
-  await appendAuditLog('role_grant', 'role', uid, `اعطای نقش ${role} به ${entry.email.trim()}`);
+  await callAdminApi('/api/admin/roles', {
+    method: 'POST',
+    body: {
+      collectionName,
+      uid,
+      email: entry.email.trim().slice(0, 120),
+      displayName: entry.displayName.trim().slice(0, 80),
+    },
+  });
 }
 
 export async function revokeRoleInCloud(
   collectionName: 'admins' | 'staff',
   uid: string,
-  email: string
+  _email?: string
 ): Promise<void> {
-  const path = `${collectionName}/${uid}`;
-  await runWithFirestoreFallback(
-    OperationType.DELETE,
-    path,
-    () => deleteDoc(doc(db, collectionName, uid)),
-    () => restCommitWrites([{ type: 'delete', path }])
-  );
-  await appendAuditLog(
-    'role_revoke',
-    'role',
-    uid,
-    `لغو نقش ${collectionName === 'admins' ? 'admin' : 'staff'} از ${email}`
+  await callAdminApi(
+    `/api/admin/roles/${encodeURIComponent(collectionName)}/${encodeURIComponent(uid.trim())}`,
+    {
+      method: 'DELETE',
+    }
   );
 }
 
 // ---------------------------------------------------------------------------
-// Audit Logs & Store Settings
+// Audit Logs (read-only on client) & Store Settings
 // ---------------------------------------------------------------------------
 export async function fetchAuditLogs(): Promise<AuditLog[]> {
   const path = 'auditLogs';
@@ -905,46 +660,18 @@ export async function saveStoreSettingsToCloud(settings: {
   vatPercent: number;
   receiptFooter?: string;
 }): Promise<void> {
-  const user = auth.currentUser;
-  if (!user || !user.emailVerified) throw new Error('نیاز به ورود مدیر است.');
-  const path = 'storeSettings/general';
   if (!ID_REGEX.test(settings.terminalId.trim())) {
     throw new Error('شناسه پایانه فقط باید شامل حروف انگلیسی، عدد، - یا _ باشد.');
   }
 
-  const baseFields = {
-    storeName: settings.storeName.trim().slice(0, 100),
-    terminalId: settings.terminalId.trim().slice(0, 32),
-    defaultVatEnabled: Boolean(settings.defaultVatEnabled),
-    vatPercent: Math.max(0, Math.min(30, Number(settings.vatPercent) || 0)),
-    receiptFooter: (settings.receiptFooter ?? '').trim().slice(0, 200),
-    updatedBy: user.uid,
-  };
-
-  await runWithFirestoreFallback(
-    OperationType.WRITE,
-    path,
-    () =>
-      setDoc(doc(db, 'storeSettings', 'general'), {
-        ...baseFields,
-        updatedAt: serverTimestamp(),
-      }),
-    () =>
-      restCommitWrites([
-        {
-          type: 'set',
-          path,
-          data: {
-            ...baseFields,
-            updatedAt: REST_SERVER_TIMESTAMP,
-          },
-        },
-      ])
-  );
-  await appendAuditLog(
-    'settings_update',
-    'settings',
-    'general',
-    `به‌روزرسانی تنظیمات فروشگاه: ${settings.storeName.trim()}`
-  );
+  await callAdminApi('/api/admin/settings', {
+    method: 'PUT',
+    body: {
+      storeName: settings.storeName.trim().slice(0, 100),
+      terminalId: settings.terminalId.trim().slice(0, 32),
+      defaultVatEnabled: Boolean(settings.defaultVatEnabled),
+      vatPercent: Math.max(0, Math.min(30, Number(settings.vatPercent) || 0)),
+      receiptFooter: (settings.receiptFooter ?? '').trim().slice(0, 200),
+    },
+  });
 }

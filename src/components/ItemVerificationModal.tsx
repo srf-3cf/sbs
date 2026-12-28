@@ -24,6 +24,7 @@ interface ItemVerificationModalProps {
   onVerified: (product: Product, result: ItemVerifyResult) => void;
   onRejected: (product: Product, result: ItemVerifyResult) => void;
   onQuickApprove?: (product: Product) => void;
+  requirePhotoScan?: boolean;
   onCancel: () => void;
 }
 
@@ -33,11 +34,13 @@ export default function ItemVerificationModal({
   onVerified,
   onRejected,
   onQuickApprove,
+  requirePhotoScan = false,
   onCancel,
 }: ItemVerificationModalProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const ownedStreamRef = useRef<MediaStream | null>(null);
   const autoCapturedRef = useRef(false);
+  const isMountedRef = useRef(true);
 
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraLoading, setCameraLoading] = useState(false);
@@ -59,8 +62,9 @@ export default function ItemVerificationModal({
     setCameraActive(false);
   };
 
-  // Reuse active #scanpay-reader video stream when available and auto-capture immediately for speed
+  // Reuse active #scanpay-reader video stream when available, or auto-open live camera in mandatory photo-scan mode
   useEffect(() => {
+    isMountedRef.current = true;
     const existingReaderVideo = document.querySelector<HTMLVideoElement>('#scanpay-reader video');
     const existingStream = existingReaderVideo?.srcObject as MediaStream | null;
     let autoTimer: number | null = null;
@@ -68,7 +72,7 @@ export default function ItemVerificationModal({
       videoRef.current.srcObject = existingStream;
       videoRef.current.play().catch(() => {});
       setCameraActive(true);
-      if (!autoCapturedRef.current) {
+      if (!requirePhotoScan && !autoCapturedRef.current) {
         autoCapturedRef.current = true;
         autoTimer = window.setTimeout(() => {
           if (videoRef.current) {
@@ -79,9 +83,12 @@ export default function ItemVerificationModal({
           }
         }, 350);
       }
+    } else if (requirePhotoScan) {
+      void startLocalCamera();
     }
 
     return () => {
+      isMountedRef.current = false;
       if (autoTimer !== null) window.clearTimeout(autoTimer);
       stopOwnedStream();
     };
@@ -132,16 +139,26 @@ export default function ItemVerificationModal({
         }
         stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
       }
+      if (!isMountedRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       ownedStreamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play().catch(() => {});
       }
-      setCameraActive(true);
+      if (isMountedRef.current) {
+        setCameraActive(true);
+      }
     } catch {
-      setCameraHint('دسترسی به دوربین در دسترس نیست. لطفاً مجوز دوربین زنده را فعال کنید.');
+      if (isMountedRef.current) {
+        setCameraHint('دسترسی به دوربین در دسترس نیست. لطفاً مجوز دوربین زنده را فعال کنید.');
+      }
     } finally {
-      setCameraLoading(false);
+      if (isMountedRef.current) {
+        setCameraLoading(false);
+      }
     }
   };
 
@@ -247,10 +264,12 @@ export default function ItemVerificationModal({
               </div>
               <div>
                 <h2 className="text-base font-extrabold text-[#14211C]">
-                  تأیید دو مرحله‌ای ضدتقلب
+                  {requirePhotoScan ? 'اسکن عکس کالا برای افزودن به سبد' : 'تأیید دو مرحله‌ای ضدتقلب'}
                 </h2>
                 <p className="text-xs text-[#5B645E]">
-                  تطبیق تصویر واقعی کالا با بارکد اسکن‌شده
+                  {requirePhotoScan
+                    ? 'تصویر کالا را مقابل دوربین اسکن کنید تا پس از تأیید در قسمت پرداختی قرار گیرد'
+                    : 'تطبیق تصویر واقعی کالا با بارکد اسکن‌شده'}
                 </p>
               </div>
             </div>
@@ -268,7 +287,7 @@ export default function ItemVerificationModal({
           <div className="mt-3.5 flex items-center gap-2.5 text-xs font-semibold">
             <div className="flex items-center gap-1.5 text-[#0B5D47] shrink-0">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
-              <span>۱. بارکد تأیید شد</span>
+              <span>{requirePhotoScan ? '۱. انتخاب کالا' : '۱. بارکد تأیید شد'}</span>
             </div>
             <div className="h-[2px] flex-1 rounded-full bg-[#E6DFD3] overflow-hidden">
               <div
@@ -293,7 +312,7 @@ export default function ItemVerificationModal({
               <span className="w-5 h-5 rounded-full bg-current/12 flex items-center justify-center text-[11px] font-bold">
                 ۲
               </span>
-              <span>تشخیص شیء</span>
+              <span>{requirePhotoScan ? 'اسکن عکس و افزودن به پرداخت' : 'تشخیص شیء'}</span>
             </div>
           </div>
         </div>
@@ -309,7 +328,9 @@ export default function ItemVerificationModal({
               className="w-16 h-16 rounded-xl shrink-0 ring-1 ring-black/5"
             />
             <div className="min-w-0 flex-1">
-              <p className="text-[11px] text-[#5B645E]">کالای مورد انتظار طبق بارکد</p>
+              <p className="text-[11px] text-[#5B645E]">
+                {requirePhotoScan ? 'کالای انتخاب‌شده جهت اسکن عکس' : 'کالای مورد انتظار طبق بارکد'}
+              </p>
               <p className="text-sm sm:text-base font-bold text-[#14211C] truncate">
                 {product.name}
               </p>
@@ -432,7 +453,7 @@ export default function ItemVerificationModal({
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>{errorMsg}</span>
               </div>
-              {onQuickApprove && (serviceUnavailable || errorMsg) && (
+              {!requirePhotoScan && onQuickApprove && (serviceUnavailable || errorMsg) && (
                 <button
                   type="button"
                   onClick={() => {
@@ -514,7 +535,11 @@ export default function ItemVerificationModal({
                       className="btn-store-primary w-full min-h-[48px] px-4 rounded-xl text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
                     >
                       <Camera className="w-4 h-4" />
-                      <span>ثبت فریم زنده و بررسی ضدتقلب</span>
+                      <span>
+                        {requirePhotoScan
+                          ? 'اسکن عکس کالا و افزودن به سبد پرداخت'
+                          : 'ثبت فریم زنده و بررسی ضدتقلب'}
+                      </span>
                     </button>
                   ) : (
                     <button
@@ -552,7 +577,7 @@ export default function ItemVerificationModal({
 
               {!capturedImage && (
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  {onQuickApprove ? (
+                  {!requirePhotoScan && onQuickApprove ? (
                     <button
                       type="button"
                       onClick={() => {
@@ -566,7 +591,11 @@ export default function ItemVerificationModal({
                       <span>افزودن فوری از روی بارکد</span>
                     </button>
                   ) : (
-                    <span className="text-[11px] text-[#5B645E]">تأیید فقط از طریق دوربین زنده</span>
+                    <span className="text-[11px] text-[#5B645E]">
+                      {requirePhotoScan
+                        ? 'افزودن به سبد پرداخت فقط پس از اسکن عکس کالا انجام می‌شود'
+                        : 'تأیید فقط از طریق دوربین زنده'}
+                    </span>
                   )}
                   <button
                     type="button"

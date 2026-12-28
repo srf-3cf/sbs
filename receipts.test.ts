@@ -14,7 +14,7 @@ import {
  * In-memory transactional Firestore test double supporting atomic reads,
  * staged writes/updates, subcollections, and rollback on transaction error.
  */
-class InMemoryTransactionalDb implements ReceiptDbAdapter {
+export class InMemoryTransactionalDb implements ReceiptDbAdapter {
   private docs = new Map<string, Record<string, unknown>>();
   private txChain: Promise<unknown> = Promise.resolve();
 
@@ -163,6 +163,12 @@ class InMemoryTransactionalDb implements ReceiptDbAdapter {
             const current = working.get(ref.path);
             if (!current) throw new Error(`Document does not exist: ${ref.path}`);
             working.set(ref.path, { ...current, ...copy });
+          });
+        },
+        delete(ref: ReceiptDocRef) {
+          writeStarted = true;
+          stagedOps.push(() => {
+            working.delete(ref.path);
           });
         },
       };
@@ -315,6 +321,7 @@ async function runTests(): Promise<void> {
       deduplicated: boolean;
       receipt: {
         id: string;
+        receiptNumber: string;
         ownerId: string;
         subtotal: number;
         discountAmount: number;
@@ -326,6 +333,7 @@ async function runTests(): Promise<void> {
     };
     assert.equal(tamperData.ok, true);
     assert.equal(tamperData.deduplicated, false);
+    assert.match(tamperData.receipt.receiptNumber, /^SP-\d{6}-\d{5}$/);
     assert.equal(tamperData.receipt.ownerId, 'phone_user_1');
     assert.equal(tamperData.receipt.items[0].product.price, 48000);
     assert.equal(tamperData.receipt.subtotal, 96000);
@@ -472,17 +480,88 @@ async function runTests(): Promise<void> {
     assert.equal(otherUserData.receipt.ownerId, 'google_user_2');
     assert.notEqual(otherUserData.receipt.id, firstData.receipt.id);
     assert.equal(db.peek('products/6260123400011')?.stock, 5);
+    assert.equal(db.peek('products/6260123400011')?.lastReceiptId, otherUserData.receipt.id);
     assert.equal(db.listCollection('receipts').length, 3);
 
+    // 4. Starter-tier caller-scoped DB adapter: phone-only sessions return 403 GOOGLE_AUTH_REQUIRED & maxDistinctItems is enforced
+    const scopedApp = express();
+    scopedApp.use(express.json());
+    scopedApp.use(
+      createReceiptRouter({
+        resolveCaller: async (req) => {
+          const auth = req.headers.authorization || '';
+          if (auth === 'Bearer phone-only') {
+            return { uid: 'phone_user_only', authType: 'phone', phone: '+989120000009' };
+          }
+          if (auth === 'Bearer google-caller') {
+            return {
+              uid: 'google_caller_1',
+              authType: 'firebase',
+              email: 'caller@example.com',
+              emailVerified: true,
+              idToken: 'fake-id-token',
+            };
+          }
+          return null;
+        },
+        getDbForCaller: (caller) => (caller.authType === 'firebase' && caller.idToken ? db : null),
+        bootstrappedAdminEmail: 'rexofficial545@gmail.com',
+        maxDistinctItems: 1,
+      })
+    );
+    const scopedServer = http.createServer(scopedApp);
+    await new Promise<void>((resolve) => scopedServer.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const scopedAddr = scopedServer.address();
+      assert.ok(scopedAddr && typeof scopedAddr === 'object');
+      const scopedUrl = `http://127.0.0.1:${scopedAddr.port}`;
+
+      const phoneCheckoutRes = await fetch(`${scopedUrl}/api/receipts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer phone-only' },
+        body: JSON.stringify({
+          requestId: 'req-phone-blocked-1',
+          items: [{ barcode: '6260123400011', quantity: 1 }],
+          paymentMethod: 'card',
+        }),
+      });
+      assert.equal(phoneCheckoutRes.status, 403);
+      const phoneBody = (await phoneCheckoutRes.json()) as { code?: string };
+      assert.equal(phoneBody.code, 'GOOGLE_AUTH_REQUIRED');
+
+      const tooManyRes = await fetch(`${scopedUrl}/api/receipts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer google-caller' },
+        body: JSON.stringify({
+          requestId: 'req-too-many-1',
+          items: [
+            { barcode: '6260123400011', quantity: 1 },
+            { barcode: '6260123400028', quantity: 1 },
+          ],
+          paymentMethod: 'card',
+        }),
+      });
+      assert.equal(tooManyRes.status, 400);
+    } finally {
+      await new Promise<void>((resolve) => scopedServer.close(() => resolve()));
+    }
+
     console.log(
-      '✓ Server receipt tests passed: tampered price & client vatEnabled ignored, insufficient stock failed atomically, duplicate requestId deduplicated safely.'
+      '✓ Server receipt tests passed: tampered price & client vatEnabled ignored, insufficient stock failed atomically, duplicate requestId deduplicated safely, caller DB scoping verified.'
     );
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }
 
-void runTests().catch((err) => {
-  console.error('✗ Server receipt test failed:', err);
-  process.exit(1);
-});
+const isDirectRun =
+  typeof process !== 'undefined' &&
+  Array.isArray(process.argv) &&
+  process.argv[1]?.endsWith('receipts.test.ts');
+
+if (isDirectRun) {
+  void runTests().catch((err) => {
+    console.error('✗ Server receipt test failed:', err);
+    process.exit(1);
+  });
+}

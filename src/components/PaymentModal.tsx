@@ -7,6 +7,7 @@ import {
   Lock,
   CheckCircle2,
   Loader2,
+  LogIn,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import type { PaymentMethod } from '../types/store';
@@ -22,6 +23,8 @@ interface PaymentModalProps {
   total: number;
   itemCount: number;
   walletBalance: number;
+  requiresGoogleAuth?: boolean;
+  onSignInWithGoogle?: () => Promise<void>;
   onClose: () => void;
   onConfirmPayment: (paymentMethod: PaymentMethod) => Promise<void>;
 }
@@ -30,6 +33,8 @@ export default function PaymentModal({
   total,
   itemCount,
   walletBalance,
+  requiresGoogleAuth = false,
+  onSignInWithGoogle,
   onClose,
   onConfirmPayment,
 }: PaymentModalProps) {
@@ -41,6 +46,7 @@ export default function PaymentModal({
   const [otpTimer, setOtpTimer] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [processing, setProcessing] = useState(false);
+  const [googleSigningIn, setGoogleSigningIn] = useState(false);
 
   const detectedBank = detectIranianBank(cardNumber);
   const rawCardDigits = toEnglishDigits(cardNumber).replace(/\D/g, '');
@@ -61,9 +67,24 @@ export default function PaymentModal({
     setError(null);
   };
 
+  const handleGoogleSignIn = async () => {
+    if (!onSignInWithGoogle) return;
+    setError(null);
+    setGoogleSigningIn(true);
+    try {
+      await onSignInWithGoogle();
+    } finally {
+      setGoogleSigningIn(false);
+    }
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
+    if (requiresGoogleAuth) {
+      setError('برای ثبت رسید ابری در دیتابیس، ابتدا با حساب گوگل وارد شوید.');
+      return;
+    }
 
     if (method === 'card') {
       if (rawCardDigits.length !== 16) {
@@ -333,6 +354,34 @@ export default function PaymentModal({
             </div>
           )}
 
+          {requiresGoogleAuth && (
+            <div className="rounded-2xl bg-[#FCF3E3] border border-[#E9D1A1] p-4 space-y-3">
+              <p className="text-xs text-[#7A5012] leading-relaxed font-medium">
+                برای ثبت نهایی خرید، به‌روزرسانی موجودی انبار و صدور رسید دیجیتال ابری، لطفاً یک‌بار با حساب گوگل وارد شوید (سبد خرید شما حفظ می‌شود).
+              </p>
+              {onSignInWithGoogle && (
+                <button
+                  type="button"
+                  onClick={() => void handleGoogleSignIn()}
+                  disabled={googleSigningIn}
+                  className="w-full min-h-[44px] rounded-xl bg-[#0B5D47] hover:bg-[#094C3A] text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  {googleSigningIn ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>در حال اتصال به گوگل...</span>
+                    </>
+                  ) : (
+                    <>
+                      <LogIn className="w-4 h-4" />
+                      <span>ورود با حساب گوگل و تکمیل خرید</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+          )}
+
           {error && (
             <div className="text-xs text-[#B91C1C] bg-red-50 border border-red-200 rounded-xl px-3.5 py-2.5">
               {error}
@@ -342,7 +391,7 @@ export default function PaymentModal({
           {/* Submit */}
           <button
             type="submit"
-            disabled={processing || (method === 'wallet' && insufficientWallet)}
+            disabled={processing || requiresGoogleAuth || (method === 'wallet' && insufficientWallet)}
             className="btn-store-primary w-full min-h-[52px] rounded-2xl text-sm sm:text-base font-bold flex items-center justify-center gap-2 cursor-pointer"
           >
             {processing ? (

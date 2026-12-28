@@ -25,9 +25,13 @@ import {
   Minus,
   Loader2,
   Image as ImageIcon,
+  FileSpreadsheet,
+  Upload,
+  Download,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import {
+  bulkImportProductsToCloud,
   deleteProductFromCloud,
   deletePromoCodeFromCloud,
   fetchAllProductsForStaff,
@@ -52,6 +56,7 @@ import {
 } from '../services/aiStudio';
 import { CATEGORIES } from '../data/products';
 import type {
+  AdminSubTab,
   AuditLog,
   BasketStylePreset,
   DiscountCode,
@@ -63,13 +68,22 @@ import type {
   RoleEntry,
   StoreSettings,
 } from '../types/store';
-import { formatDateTimeFa, formatNumberFa, formatToman, toEnglishDigits } from '../utils/format';
+import {
+  formatDateTimeFa,
+  formatNumberFa,
+  formatReceiptNumber,
+  formatToman,
+  toEnglishDigits,
+} from '../utils/format';
+import {
+  downloadExcelProductTemplate,
+  parseExcelProductsFile,
+  type ExcelParseResult,
+} from '../utils/excelProducts';
 import { getProductVisual } from '../utils/storeVisuals';
 import { BOOTSTRAPPED_ADMIN_EMAIL } from '../lib/firebase';
 import BarcodeSvg, { computeEan13CheckDigit } from './BarcodeSvg';
 import CategoryThumb from './CategoryThumb';
-
-type AdminSubTab = 'products' | 'aiStudio' | 'promos' | 'orders' | 'roles' | 'audit';
 
 const BASKET_STYLE_OPTIONS: Array<{
   id: BasketStylePreset;
@@ -101,6 +115,8 @@ const BASKET_STYLE_OPTIONS: Array<{
 interface AdminPanelProps {
   storeSettings: StoreSettings;
   curatedBaskets?: ManagerBasketShowcase[];
+  initialSubTab?: AdminSubTab;
+  onSubTabChange?: (tab: AdminSubTab) => void;
   onBasketsUpdated?: (baskets: ManagerBasketShowcase[]) => void;
   onSettingsUpdated: (settings: StoreSettings) => void;
   onCatalogChanged: () => void;
@@ -110,6 +126,8 @@ interface AdminPanelProps {
 export default function AdminPanel({
   storeSettings,
   curatedBaskets = [],
+  initialSubTab = 'products',
+  onSubTabChange,
   onBasketsUpdated,
   onSettingsUpdated,
   onCatalogChanged,
@@ -125,7 +143,7 @@ export default function AdminPanel({
     signInWithGoogle,
   } = useAuth();
 
-  const [subTab, setSubTab] = useState<AdminSubTab>('products');
+  const [subTab, setSubTab] = useState<AdminSubTab>(initialSubTab);
   const [loading, setLoading] = useState(false);
   const [toast, setToast] = useState<{ text: string; type: 'ok' | 'err' } | null>(null);
   const [copiedUid, setCopiedUid] = useState(false);
@@ -168,6 +186,14 @@ export default function AdminPanel({
     text: string;
     needsPaidKey?: boolean;
   } | null>(null);
+
+  // Bulk Excel import modal state
+  const [showBulkExcelModal, setShowBulkExcelModal] = useState(false);
+  const [bulkParsing, setBulkParsing] = useState(false);
+  const [bulkImporting, setBulkImporting] = useState(false);
+  const [bulkFileName, setBulkFileName] = useState('');
+  const [bulkResult, setBulkResult] = useState<ExcelParseResult | null>(null);
+  const [bulkError, setBulkError] = useState<string | null>(null);
 
   // AI Curated Basket Studio state
   const [baskets, setBaskets] = useState<ManagerBasketShowcase[]>(curatedBaskets);
@@ -228,6 +254,15 @@ export default function AdminPanel({
   useEffect(() => {
     setBaskets(curatedBaskets);
   }, [curatedBaskets]);
+
+  useEffect(() => {
+    const adminOnly = initialSubTab === 'promos' || initialSubTab === 'orders' || initialSubTab === 'roles' || initialSubTab === 'audit';
+    if (adminOnly && !isAdmin) {
+      setSubTab('products');
+    } else {
+      setSubTab(initialSubTab);
+    }
+  }, [initialSubTab, isAdmin]);
 
   const loadData = useCallback(async () => {
     if (!isStaff) return;
@@ -376,6 +411,66 @@ export default function AdminPanel({
     }
   };
 
+  const openBulkExcelModal = () => {
+    setBulkFileName('');
+    setBulkResult(null);
+    setBulkError(null);
+    setBulkParsing(false);
+    setBulkImporting(false);
+    setShowBulkExcelModal(true);
+  };
+
+  const handleExcelFileSelect = async (file: File | null) => {
+    if (!file) return;
+    setBulkFileName(file.name);
+    setBulkError(null);
+    setBulkResult(null);
+    setBulkParsing(true);
+    try {
+      const parsed = await parseExcelProductsFile(file);
+      if (parsed.validRows.length === 0 && parsed.errors.length === 0) {
+        setBulkError('هیچ ردیف کالای معتبری در فایل اکسل پیدا نشد.');
+      } else {
+        setBulkResult(parsed);
+      }
+    } catch (err) {
+      setBulkError(err instanceof Error ? err.message : 'خواندن فایل اکسل ناموفق بود.');
+    } finally {
+      setBulkParsing(false);
+    }
+  };
+
+  const handleConfirmBulkImport = async () => {
+    if (!bulkResult || bulkResult.validRows.length === 0) return;
+    setBulkImporting(true);
+    setBulkError(null);
+    try {
+      const payload = bulkResult.validRows.map((row) => ({
+        barcode: row.barcode,
+        name: row.name,
+        brand: row.brand,
+        category: row.category,
+        unit: row.unit,
+        price: row.price,
+        stock: row.stock,
+        sku: row.sku,
+        description: row.description,
+        isActive: row.isActive,
+      }));
+      const res = await bulkImportProductsToCloud(payload);
+      setShowBulkExcelModal(false);
+      notify(
+        `ورود گروهی اکسل انجام شد: ${formatNumberFa(res.createdCount)} کالای جدید و ${formatNumberFa(res.updatedCount)} بروزرسانی.`
+      );
+      await loadData();
+      onCatalogChanged();
+    } catch (err) {
+      setBulkError(err instanceof Error ? err.message : 'ثبت گروهی کالاها با خطا مواجه شد.');
+    } finally {
+      setBulkImporting(false);
+    }
+  };
+
   const handleSaveProduct = async (e: FormEvent) => {
     e.preventDefault();
     setPError(null);
@@ -385,6 +480,12 @@ export default function AdminPanel({
     const cleanUnit = pUnit.trim() || '۱ عدد';
     const priceNum = Number(toEnglishDigits(pPrice).replace(/[^0-9]/g, ''));
     const stockNum = Number(toEnglishDigits(pStock).replace(/[^0-9]/g, ''));
+    const isStaffStockOnly = Boolean(editingProduct && !isAdmin);
+
+    if (!editingProduct && !isAdmin) {
+      setPError('فقط مدیر فروشگاه مجاز به تعریف کالای جدید و تعیین قیمت است.');
+      return;
+    }
 
     setPSaving(true);
     try {
@@ -401,7 +502,8 @@ export default function AdminPanel({
           description: pDesc.trim(),
           isActive: pActive,
         },
-        Boolean(editingProduct)
+        Boolean(editingProduct),
+        isStaffStockOnly
       );
 
       let imageNote = '';
@@ -432,9 +534,11 @@ export default function AdminPanel({
 
       setShowProductModal(false);
       notify(
-        editingProduct
-          ? 'کالا با موفقیت ویرایش شد.'
-          : `کالای جدید در دیتابیس ثبت شد${imageNote}`
+        isStaffStockOnly
+          ? 'موجودی انبار با موفقیت بروزرسانی شد.'
+          : editingProduct
+            ? 'کالا با موفقیت ویرایش شد.'
+            : `کالای جدید در دیتابیس ثبت شد${imageNote}`
       );
       await loadData();
       onCatalogChanged();
@@ -706,12 +810,20 @@ export default function AdminPanel({
 
   const handleRefund = async (receiptId: string) => {
     try {
-      await refundReceiptInCloud(receiptId);
+      const res = await refundReceiptInCloud(receiptId);
       setConfirmRefundId(null);
-      notify(`رسید ${receiptId} به وضعیت مرجوع‌شده تغییر یافت.`);
+      const walletMsg =
+        res.walletRefundedAmount > 0
+          ? ` و ${formatToman(res.walletRefundedAmount)} به کیف پول بازگشت داده شد`
+          : '';
+      notify(
+        `رسید ${receiptId} مرجوع شد (${formatNumberFa(res.restoredUnits)} عدد موجودی بازگشت${walletMsg}).`
+      );
       await loadData();
-    } catch {
-      notify('ثبت مرجوعی ناموفق بود.', 'err');
+      onCatalogChanged();
+    } catch (err) {
+      setConfirmRefundId(null);
+      notify(err instanceof Error ? err.message : 'ثبت مرجوعی ناموفق بود.', 'err');
     }
   };
 
@@ -822,14 +934,16 @@ export default function AdminPanel({
               <span>بارگذاری اقلام اولیه</span>
             </button>
           )}
-          <button
-            type="button"
-            onClick={openNewProduct}
-            className="btn-store-primary min-h-[40px] px-4 rounded-xl text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-          >
-            <Plus className="w-4 h-4" />
-            <span>تعریف کالای جدید</span>
-          </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={openBulkExcelModal}
+              className="btn-store-primary min-h-[40px] px-4 rounded-xl text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>تعریف کالا (آپلود اکسل)</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -889,7 +1003,10 @@ export default function AdminPanel({
             <button
               key={id}
               type="button"
-              onClick={() => setSubTab(id)}
+              onClick={() => {
+                setSubTab(id);
+                onSubTabChange?.(id);
+              }}
               className={`min-h-[42px] px-4 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                 subTab === id
                   ? 'bg-[#0B5D47] text-white'
@@ -939,24 +1056,23 @@ export default function AdminPanel({
                   ? 'هنوز کالایی در دیتابیس ابری تعریف نشده است.'
                   : 'کالایی مطابق جستجو یافت نشد.'}
               </p>
-              {products.length === 0 && (
+              {products.length === 0 && isAdmin && (
                 <div className="flex flex-wrap items-center justify-center gap-2.5">
                   <button
                     type="button"
-                    onClick={openNewProduct}
-                    className="btn-store-primary min-h-[42px] px-4 rounded-xl text-white text-xs font-semibold cursor-pointer"
+                    onClick={openBulkExcelModal}
+                    className="btn-store-primary min-h-[42px] px-4 rounded-xl text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                   >
-                    تعریف اولین کالا
+                    <FileSpreadsheet className="w-4 h-4" />
+                    <span>آپلود فایل اکسل کالاها</span>
                   </button>
-                  {isAdmin && (
-                    <button
-                      type="button"
-                      onClick={handleSeedCatalog}
-                      className="min-h-[42px] px-4 rounded-xl border border-[#E6DFD3] text-xs font-semibold text-[#14211C] hover:bg-[#FAF7F2] cursor-pointer"
-                    >
-                      بارگذاری ۱۸ کالای پیش‌فرض فروشگاه
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={handleSeedCatalog}
+                    className="min-h-[42px] px-4 rounded-xl border border-[#E6DFD3] text-xs font-semibold text-[#14211C] hover:bg-[#FAF7F2] cursor-pointer"
+                  >
+                    بارگذاری ۱۸ کالای پیش‌فرض فروشگاه
+                  </button>
                 </div>
               )}
             </div>
@@ -1529,7 +1645,9 @@ export default function AdminPanel({
                 <div key={ord.id} className="p-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono font-bold text-sm text-[#14211C]" dir="ltr">{ord.id}</span>
+                      <span className="font-mono font-bold text-sm text-[#14211C]" dir="ltr">
+                        {formatReceiptNumber(ord)}
+                      </span>
                       <span className={`text-xs font-semibold ${ord.status === 'refunded' ? 'text-[#B91C1C]' : 'text-[#0B5D47]'}`}>
                         {ord.status === 'refunded' ? 'مرجوع‌شده' : 'پرداخت موفق'}
                       </span>
@@ -1581,7 +1699,7 @@ export default function AdminPanel({
           <div className="lg:col-span-5 store-card rounded-3xl p-5">
             <h2 className="text-base font-bold text-[#14211C]">اعطای سطح دسترسی</h2>
             <p className="text-xs text-[#5B645E] mt-1 leading-relaxed">
-              فروشندگان (Staff) می‌توانند کالا تعریف و ویرایش کنند. مدیران (Admin) علاوه بر آن، اجازه حذف کالا، کد تخفیف، مرجوعی و مشاهده لاگ امنیتی دارند.
+              فروشندگان (Staff) فقط می‌توانند موجودی انبار کالاها را تغییر دهند. مدیران (Admin) علاوه بر آن، اجازه تعریف یا حذف کالا، تغییر قیمت، ورود گروهی اکسل، کد تخفیف، مرجوعی و مشاهده لاگ امنیتی دارند.
             </p>
             <form onSubmit={handleGrantRole} className="mt-4 space-y-3">
               <div>
@@ -1802,7 +1920,11 @@ export default function AdminPanel({
           <div className="bg-[#FAF7F2] w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl max-h-[92vh] overflow-y-auto border border-[#E6DFD3] shadow-2xl animate-pop-in">
             <div className="px-5 py-4 border-b border-[#E6DFD3] flex items-center justify-between">
               <h3 className="text-base font-bold text-[#14211C]">
-                {editingProduct ? 'ویرایش مشخصات کالا' : 'تعریف کالای جدید در دیتابیس'}
+                {editingProduct
+                  ? isAdmin
+                    ? 'ویرایش مشخصات کالا'
+                    : 'بروزرسانی موجودی انبار (اپراتور)'
+                  : 'تعریف کالای جدید در دیتابیس'}
               </h3>
               <button
                 type="button"
@@ -1813,6 +1935,12 @@ export default function AdminPanel({
               </button>
             </div>
             <form onSubmit={handleSaveProduct} className="p-5 space-y-3.5">
+              {editingProduct && !isAdmin && (
+                <div className="rounded-xl bg-[#FCF3E3] border border-[#E7C98F] px-3.5 py-2.5 text-xs text-[#7D4E0B]">
+                  اپراتور (Staff) فقط مجاز به تغییر موجودی انبار است؛ تغییر قیمت و مشخصات کالا تنها با دسترسی مدیر انجام می‌شود.
+                </div>
+              )}
+
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <label className="text-xs font-semibold text-[#2E3C36]">بارکد (یکتا) *</label>
@@ -1843,10 +1971,11 @@ export default function AdminPanel({
                 <label className="block text-xs font-semibold text-[#2E3C36] mb-1">نام کالا *</label>
                 <input
                   type="text"
+                  disabled={!isAdmin}
                   value={pName}
                   onChange={(e) => setPName(e.target.value)}
                   placeholder="مثلاً شیر کم‌چرب استریل"
-                  className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] focus:border-[#0B5D47] focus:bg-white focus:outline-none text-sm"
+                  className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] disabled:opacity-60 focus:border-[#0B5D47] focus:bg-white focus:outline-none text-sm"
                 />
               </div>
 
@@ -1855,18 +1984,20 @@ export default function AdminPanel({
                   <label className="block text-xs font-semibold text-[#2E3C36] mb-1">برند *</label>
                   <input
                     type="text"
+                    disabled={!isAdmin}
                     value={pBrand}
                     onChange={(e) => setPBrand(e.target.value)}
                     placeholder="مثلاً کاله"
-                    className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm"
+                    className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] disabled:opacity-60 text-sm"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-[#2E3C36] mb-1">دسته‌بندی *</label>
                   <select
+                    disabled={!isAdmin}
                     value={pCategory}
                     onChange={(e) => setPCategory(e.target.value as ProductCategory)}
-                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm"
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] disabled:opacity-60 text-sm"
                   >
                     {CATEGORIES.map((c) => (
                       <option key={c} value={c}>{c}</option>
@@ -1877,14 +2008,17 @@ export default function AdminPanel({
 
               <div className="grid grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-[#2E3C36] mb-1">قیمت (تومان) *</label>
+                  <label className="block text-xs font-semibold text-[#2E3C36] mb-1">
+                    قیمت (تومان) {isAdmin ? '*' : '(فقط مدیر)'}
+                  </label>
                   <input
                     type="text"
                     inputMode="numeric"
+                    disabled={!isAdmin}
                     value={pPrice}
                     onChange={(e) => setPPrice(e.target.value)}
                     placeholder="45000"
-                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm tabular-nums"
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] disabled:opacity-60 text-sm tabular-nums"
                   />
                 </div>
                 <div>
@@ -1895,17 +2029,18 @@ export default function AdminPanel({
                     value={pStock}
                     onChange={(e) => setPStock(e.target.value)}
                     placeholder="50"
-                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm tabular-nums"
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#FAF7F2] border border-[#0B5D47]/50 text-sm tabular-nums"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-[#2E3C36] mb-1">واحد / وزن *</label>
                   <input
                     type="text"
+                    disabled={!isAdmin}
                     value={pUnit}
                     onChange={(e) => setPUnit(e.target.value)}
                     placeholder="۱ لیتر"
-                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm"
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] disabled:opacity-60 text-sm"
                   />
                 </div>
               </div>
@@ -1915,10 +2050,11 @@ export default function AdminPanel({
                 <input
                   type="text"
                   dir="ltr"
+                  disabled={!isAdmin}
                   value={pSku}
                   onChange={(e) => setPSku(e.target.value)}
                   placeholder="SKU-1042"
-                  className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm font-mono"
+                  className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] disabled:opacity-60 text-sm font-mono"
                 />
               </div>
 
@@ -1926,95 +2062,100 @@ export default function AdminPanel({
                 <label className="block text-xs font-semibold text-[#2E3C36] mb-1">توضیحات کالا (اختیاری)</label>
                 <textarea
                   rows={2}
+                  disabled={!isAdmin}
                   value={pDesc}
                   onChange={(e) => setPDesc(e.target.value)}
                   placeholder="توضیحات تکمیلی برای اپراتور..."
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] text-sm"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#FAF7F2] border border-[#E6DFD3] disabled:opacity-60 text-sm"
                 />
               </div>
 
-              <div className="rounded-2xl border border-[#E6DFD3] bg-white p-3.5 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-3 min-w-0">
-                  <CategoryThumb
-                    category={pCategory}
-                    barcode={toEnglishDigits(pBarcode).trim()}
-                    productName={pName.trim()}
-                    alt={pName || 'پیش‌نمایش کالا'}
-                    className="w-16 h-16 rounded-xl shrink-0 ring-1 ring-black/5"
-                  />
-                  <div className="min-w-0">
-                    <p className="text-xs font-bold text-[#14211C] truncate">
-                      {pName.trim() || 'پیش‌نمایش تصویر کالا'}
-                    </p>
-                    <p className="text-[11px] text-[#5B645E] mt-0.5 leading-snug">
-                      {getProductVisual(pCategory, toEnglishDigits(pBarcode).trim(), pName.trim()).isAiGenerated
-                        ? 'تصویر اختصاصی ساخته‌شده با هوش مصنوعی'
-                        : 'هوش مصنوعی بر اساس نام کالا تصویر واقعی و استودیویی می‌سازد.'}
-                    </p>
+              {isAdmin && (
+                <>
+                  <div className="rounded-2xl border border-[#E6DFD3] bg-white p-3.5 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <CategoryThumb
+                        category={pCategory}
+                        barcode={toEnglishDigits(pBarcode).trim()}
+                        productName={pName.trim()}
+                        alt={pName || 'پیش‌نمایش کالا'}
+                        className="w-16 h-16 rounded-xl shrink-0 ring-1 ring-black/5"
+                      />
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-[#14211C] truncate">
+                          {pName.trim() || 'پیش‌نمایش تصویر کالا'}
+                        </p>
+                        <p className="text-[11px] text-[#5B645E] mt-0.5 leading-snug">
+                          {getProductVisual(pCategory, toEnglishDigits(pBarcode).trim(), pName.trim()).isAiGenerated
+                            ? 'تصویر اختصاصی ساخته‌شده با هوش مصنوعی'
+                            : 'هوش مصنوعی بر اساس نام کالا تصویر واقعی و استودیویی می‌سازد.'}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={pAiGenerating || !pName.trim()}
+                      onClick={() => void handleGenerateModalProductImage()}
+                      className="min-h-[38px] px-3 rounded-xl bg-[#0B5D47]/10 hover:bg-[#0B5D47] text-[#0B5D47] hover:text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors shrink-0 disabled:opacity-50"
+                    >
+                      {pAiGenerating ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5" />
+                      )}
+                      <span>{pAiGenerating ? 'در حال ساخت...' : 'ساخت تصویر با AI'}</span>
+                    </button>
                   </div>
-                </div>
-                <button
-                  type="button"
-                  disabled={pAiGenerating || !pName.trim()}
-                  onClick={() => void handleGenerateModalProductImage()}
-                  className="min-h-[38px] px-3 rounded-xl bg-[#0B5D47]/10 hover:bg-[#0B5D47] text-[#0B5D47] hover:text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors shrink-0 disabled:opacity-50"
-                >
-                  {pAiGenerating ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Sparkles className="w-3.5 h-3.5" />
+
+                  {pAiFeedback && (
+                    <div
+                      className={`text-xs rounded-xl px-3 py-2 border ${
+                        pAiFeedback.ok
+                          ? 'bg-[#0B5D47]/[0.07] border-[#0B5D47]/20 text-[#0B5D47]'
+                          : 'bg-red-50 border-red-200 text-[#B91C1C]'
+                      }`}
+                    >
+                      <p>{pAiFeedback.text}</p>
+                      {pAiFeedback.needsPaidKey && (
+                        <p className="text-[11px] mt-1 text-[#5B645E]">
+                          در منوی Settings &gt; Secrets یک کلید API دارای صورت‌حساب انتخاب کنید.
+                        </p>
+                      )}
+                    </div>
                   )}
-                  <span>{pAiGenerating ? 'در حال ساخت...' : 'ساخت تصویر با AI'}</span>
-                </button>
-              </div>
 
-              {pAiFeedback && (
-                <div
-                  className={`text-xs rounded-xl px-3 py-2 border ${
-                    pAiFeedback.ok
-                      ? 'bg-[#0B5D47]/[0.07] border-[#0B5D47]/20 text-[#0B5D47]'
-                      : 'bg-red-50 border-red-200 text-[#B91C1C]'
-                  }`}
-                >
-                  <p>{pAiFeedback.text}</p>
-                  {pAiFeedback.needsPaidKey && (
-                    <p className="text-[11px] mt-1 text-[#5B645E]">
-                      در منوی Settings &gt; Secrets یک کلید API دارای صورت‌حساب انتخاب کنید.
-                    </p>
+                  {!editingProduct && (
+                    <div className="flex items-center justify-between text-xs text-[#2E3C36] pt-1">
+                      <span className="flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-[#0B5D47]" />
+                        تولید خودکار تصویر متناسب با نام کالا هنگام ثبت نهایی
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={pAiAutoGenerate}
+                        onClick={() => setPAiAutoGenerate((v) => !v)}
+                        className={`relative w-10 h-6 rounded-full transition-colors cursor-pointer ${pAiAutoGenerate ? 'bg-[#0B5D47]' : 'bg-[#D6CEC0]'}`}
+                      >
+                        <span className={`absolute top-1 w-4 h-4 rounded-full bg-white transition-all ${pAiAutoGenerate ? 'left-1' : 'left-5'}`} />
+                      </button>
+                    </div>
                   )}
-                </div>
-              )}
 
-              {!editingProduct && (
-                <div className="flex items-center justify-between text-xs text-[#2E3C36] pt-1">
-                  <span className="flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-[#0B5D47]" />
-                    تولید خودکار تصویر متناسب با نام کالا هنگام ثبت نهایی
-                  </span>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={pAiAutoGenerate}
-                    onClick={() => setPAiAutoGenerate((v) => !v)}
-                    className={`relative w-10 h-6 rounded-full transition-colors cursor-pointer ${pAiAutoGenerate ? 'bg-[#0B5D47]' : 'bg-[#D6CEC0]'}`}
-                  >
-                    <span className={`absolute top-1 w-4 h-4 rounded-full bg-white transition-all ${pAiAutoGenerate ? 'left-1' : 'left-5'}`} />
-                  </button>
-                </div>
+                  <div className="flex items-center justify-between text-xs text-[#2E3C36] pt-1">
+                    <span>فعال و قابل اسکن توسط مشتریان در فروشگاه</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={pActive}
+                      onClick={() => setPActive((v) => !v)}
+                      className={`relative w-10 h-6 rounded-full transition-colors cursor-pointer ${pActive ? 'bg-[#0B5D47]' : 'bg-[#D6CEC0]'}`}
+                    >
+                      <span className={`absolute top-1 w-4 h-4 rounded-full bg-white transition-all ${pActive ? 'left-1' : 'left-5'}`} />
+                    </button>
+                  </div>
+                </>
               )}
-
-              <div className="flex items-center justify-between text-xs text-[#2E3C36] pt-1">
-                <span>فعال و قابل اسکن توسط مشتریان در فروشگاه</span>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={pActive}
-                  onClick={() => setPActive((v) => !v)}
-                  className={`relative w-10 h-6 rounded-full transition-colors cursor-pointer ${pActive ? 'bg-[#0B5D47]' : 'bg-[#D6CEC0]'}`}
-                >
-                  <span className={`absolute top-1 w-4 h-4 rounded-full bg-white transition-all ${pActive ? 'left-1' : 'left-5'}`} />
-                </button>
-              </div>
 
               {pError && (
                 <p className="text-xs text-[#B91C1C] bg-red-50 border border-red-200 rounded-xl px-3 py-2">{pError}</p>
@@ -2032,9 +2173,11 @@ export default function AdminPanel({
                       ? !editingProduct && pAiAutoGenerate
                         ? 'در حال ثبت و ساخت تصویر...'
                         : 'در حال ذخیره...'
-                      : editingProduct
-                        ? 'ذخیره تغییرات'
-                        : 'ثبت کالا در دیتابیس'}
+                      : editingProduct && !isAdmin
+                        ? 'بروزرسانی موجودی انبار'
+                        : editingProduct
+                          ? 'ذخیره تغییرات'
+                          : 'ثبت کالا در دیتابیس'}
                   </span>
                 </button>
                 <button
@@ -2046,6 +2189,194 @@ export default function AdminPanel({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Excel Products Import Modal (Admin Only) */}
+      {showBulkExcelModal && isAdmin && (
+        <div className="fixed inset-0 z-50 bg-[#0B1C16]/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4" role="dialog" aria-modal="true">
+          <div className="bg-[#FAF7F2] w-full sm:max-w-3xl rounded-t-3xl sm:rounded-3xl max-h-[92vh] overflow-y-auto border border-[#E6DFD3] shadow-2xl animate-pop-in">
+            <div className="px-5 py-4 border-b border-[#E6DFD3] flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-[#0B5D47]/10 text-[#0B5D47] flex items-center justify-center">
+                  <FileSpreadsheet className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-[#14211C]">
+                    ورود گروهی کالاها از فایل اکسل (Excel / CSV)
+                  </h3>
+                  <p className="text-xs text-[#5B645E]">
+                    تمامی اجناس فایل اکسل به‌صورت یکجا در دیتابیس ثبت یا بروزرسانی می‌شوند.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowBulkExcelModal(false)}
+                className="min-h-[38px] min-w-[38px] rounded-xl hover:bg-white flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs text-[#5B645E]">
+                  تمام اقلام فایل اکسل به صورت یکجا به فروشگاه اضافه یا بروزرسانی می‌شوند.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowBulkExcelModal(false);
+                    openNewProduct();
+                  }}
+                  className="text-xs font-semibold text-[#0B5D47] hover:underline shrink-0 cursor-pointer flex items-center gap-1"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>ثبت تکی یک کالا</span>
+                </button>
+              </div>
+
+              <div className="rounded-2xl bg-white border border-[#E6DFD3] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-1 text-xs text-[#5B645E]">
+                  <p className="font-bold text-[#14211C]">ستون‌های پشتیبانی‌شده در فایل اکسل:</p>
+                  <p>
+                    <span className="font-semibold text-[#2E3C36]">نام کالا</span> و{' '}
+                    <span className="font-semibold text-[#2E3C36]">قیمت</span> الزامی هستند. ستون‌های{' '}
+                    <span className="font-mono">بارکد، برند، دسته، واحد، موجودی، SKU، توضیحات، فعال</span> اختیاری‌اند (اگر بارکد خالی باشد، بارکد EAN-13 خودکار ساخته می‌شود).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={downloadExcelProductTemplate}
+                  className="min-h-[40px] px-3.5 rounded-xl border border-[#0B5D47]/35 text-[#0B5D47] hover:bg-[#0B5D47]/[0.06] text-xs font-bold flex items-center gap-1.5 shrink-0 cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>دانلود فایل نمونه (.xlsx)</span>
+                </button>
+              </div>
+
+              <label className="block rounded-2xl border-2 border-dashed border-[#C7BFB1] hover:border-[#0B5D47] bg-white p-6 text-center cursor-pointer transition-colors">
+                <input
+                  type="file"
+                  accept=".xlsx,.xls,.csv"
+                  className="sr-only"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0] ?? null;
+                    void handleExcelFileSelect(file);
+                    e.currentTarget.value = '';
+                  }}
+                />
+                <div className="flex flex-col items-center gap-2">
+                  <div className="w-11 h-11 rounded-2xl bg-[#0B5D47]/10 text-[#0B5D47] flex items-center justify-center">
+                    {bulkParsing ? (
+                      <Loader2 className="w-5 h-5 animate-spin" />
+                    ) : (
+                      <Upload className="w-5 h-5" />
+                    )}
+                  </div>
+                  <p className="text-sm font-bold text-[#14211C]">
+                    {bulkFileName || 'فایل اکسل (.xlsx، .xls یا .csv) را انتخاب کنید'}
+                  </p>
+                  <p className="text-xs text-[#5B645E]">
+                    حداکثر ۱۰۰۰ کالا در هر بار بارگذاری
+                  </p>
+                </div>
+              </label>
+
+              {bulkError && (
+                <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-[#B91C1C]">
+                  {bulkError}
+                </div>
+              )}
+
+              {bulkResult && (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center gap-3 text-xs font-semibold">
+                    <span className="text-[#0B5D47]">
+                      {formatNumberFa(bulkResult.validRows.length)} ردیف معتبر آماده ثبت
+                    </span>
+                    {bulkResult.errors.length > 0 && (
+                      <span className="text-[#B91C1C]">
+                        · {formatNumberFa(bulkResult.errors.length)} ردیف دارای خطا
+                      </span>
+                    )}
+                  </div>
+
+                  {bulkResult.errors.length > 0 && (
+                    <div className="rounded-2xl bg-red-50 border border-red-200 p-3 max-h-32 overflow-y-auto space-y-1 text-xs text-[#B91C1C]">
+                      {bulkResult.errors.map((err, i) => (
+                        <p key={`${err.rowNumber}-${i}`}>{err.message}</p>
+                      ))}
+                    </div>
+                  )}
+
+                  {bulkResult.validRows.length > 0 && (
+                    <div className="rounded-2xl border border-[#E6DFD3] bg-white overflow-x-auto max-h-64 overflow-y-auto">
+                      <table className="w-full text-right text-xs">
+                        <thead className="bg-[#FAF7F2] border-b border-[#E6DFD3] text-[#5B645E] sticky top-0">
+                          <tr>
+                            <th className="py-2.5 px-3">بارکد</th>
+                            <th className="py-2.5 px-3">نام کالا</th>
+                            <th className="py-2.5 px-3">برند</th>
+                            <th className="py-2.5 px-3">دسته</th>
+                            <th className="py-2.5 px-3">قیمت</th>
+                            <th className="py-2.5 px-3">موجودی</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#EFEAE0]">
+                          {bulkResult.validRows.slice(0, 50).map((row) => (
+                            <tr key={row.barcode}>
+                              <td className="py-2 px-3 font-mono" dir="ltr" style={{ textAlign: 'right' }}>
+                                {row.barcode}
+                              </td>
+                              <td className="py-2 px-3 font-semibold text-[#14211C]">{row.name}</td>
+                              <td className="py-2 px-3 text-[#5B645E]">{row.brand}</td>
+                              <td className="py-2 px-3 text-[#5B645E]">{row.category}</td>
+                              <td className="py-2 px-3 font-bold text-[#0B5D47] tabular-nums">
+                                {formatToman(row.price)}
+                              </td>
+                              <td className="py-2 px-3 tabular-nums">{formatNumberFa(row.stock)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                      {bulkResult.validRows.length > 50 && (
+                        <p className="p-2.5 text-center text-[11px] text-[#5B645E] border-t border-[#EFEAE0]">
+                          نمایش ۵۰ ردیف اول از {formatNumberFa(bulkResult.validRows.length)} ردیف معتبر
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex gap-2.5 pt-2">
+                <button
+                  type="button"
+                  disabled={bulkImporting || !bulkResult || bulkResult.validRows.length === 0}
+                  onClick={() => void handleConfirmBulkImport()}
+                  className="btn-store-primary flex-1 min-h-[46px] rounded-xl disabled:opacity-50 text-white text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {bulkImporting && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>
+                    {bulkImporting
+                      ? 'در حال ثبت گروهی کالاها...'
+                      : bulkResult && bulkResult.validRows.length > 0
+                        ? `ثبت یکجای ${formatNumberFa(bulkResult.validRows.length)} کالا در دیتابیس`
+                        : 'ابتدا فایل اکسل معتبر انتخاب کنید'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowBulkExcelModal(false)}
+                  className="min-h-[46px] px-4 rounded-xl border border-[#E6DFD3] text-sm text-[#2E3C36] cursor-pointer"
+                >
+                  بستن
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

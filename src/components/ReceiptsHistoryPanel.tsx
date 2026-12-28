@@ -1,7 +1,13 @@
 import { useMemo, useState } from 'react';
 import { ReceiptText, Search, ChevronLeft, Trash2 } from 'lucide-react';
 import type { Receipt } from '../types/store';
-import { formatDateTimeFa, formatNumberFa, formatToman, toEnglishDigits } from '../utils/format';
+import {
+  formatDateTimeFa,
+  formatNumberFa,
+  formatReceiptNumber,
+  formatToman,
+  toEnglishDigits,
+} from '../utils/format';
 
 interface ReceiptsHistoryPanelProps {
   receipts: Receipt[];
@@ -24,6 +30,7 @@ export default function ReceiptsHistoryPanel({
     if (!q) return receipts;
     return receipts.filter(
       (r) =>
+        formatReceiptNumber(r).toLowerCase().includes(q) ||
         r.id.toLowerCase().includes(q) ||
         r.trackingCode.includes(q) ||
         r.items.some((i) => i.product.name.toLowerCase().includes(q))
@@ -105,7 +112,7 @@ export default function ReceiptsHistoryPanel({
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-sm font-bold text-[#14211C] font-mono" dir="ltr">
-                        {receipt.id}
+                        {formatReceiptNumber(receipt)}
                       </span>
                       <span className="text-xs text-[#5B645E]">
                         {formatDateTimeFa(receipt.createdAt)}

@@ -7,15 +7,10 @@ import express, { type Request, type Response, type NextFunction } from 'express
 import { GoogleGenAI } from '@google/genai';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
-import { getFirestore, Timestamp as AdminTimestamp } from 'firebase-admin/firestore';
 import { createServer as createViteServer } from 'vite';
-import {
-  createReceiptRouter,
-  type ReceiptDbAdapter,
-  type ReceiptDocRef,
-  type ReceiptQuery,
-  type ReceiptTx,
-} from './server/receiptCheckout.ts';
+import { createReceiptRouter } from './server/receiptCheckout.ts';
+import { createAdminActionsRouter } from './server/adminActions.ts';
+import { createCallerFirestoreRestAdapter } from './server/firestoreRestAdapter.ts';
 
 const VITE_CLIENT_NO_WS_SHIM = `
 const sheetsMap = new Map();
@@ -117,10 +112,6 @@ const adminApp = getApps().length
   ? getApp()
   : initializeApp(firebaseProjectId ? { projectId: firebaseProjectId } : undefined);
 const adminAuth = getAuth(adminApp);
-const adminDb =
-  firestoreDatabaseId && firestoreDatabaseId !== '(default)'
-    ? getFirestore(adminApp, firestoreDatabaseId)
-    : getFirestore(adminApp);
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -668,15 +659,29 @@ async function bootstrap(): Promise<void> {
   app.set('trust proxy', 1);
 
   // Baseline security headers (avoid X-Frame-Options so AI Studio preview iframe works)
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    if (
+      req.path === '/admin' ||
+      req.path.startsWith('/admin/') ||
+      req.path.startsWith('/api/admin')
+    ) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    }
     next();
   });
 
   const defaultJsonParser = express.json({ limit: '64kb' });
   app.use((req, res, next) => {
-    if (req.path === '/api/verify-item' || req.path === '/api/firestore/commit') {
+    if (
+      req.path === '/api/verify-item' ||
+      req.path === '/api/firestore/commit' ||
+      req.path === '/api/admin/products/bulk' ||
+      req.path === '/api/admin/seed-catalog'
+    ) {
       next();
       return;
     }
@@ -855,25 +860,15 @@ async function bootstrap(): Promise<void> {
     });
   });
 
-  app.get('/api/auth/me', requirePhoneSession, async (req: Request, res: Response) => {
-    const user = (req as Request & { sessionUser?: SessionPayload }).sessionUser!;
-    let walletBalance = 0;
-    try {
-      const snap = await adminDb.doc(`users/${user.uid}/private/info`).get();
-      if (snap.exists) {
-        const raw = Number(snap.data()?.walletBalance ?? 0);
-        if (Number.isFinite(raw) && raw >= 0) walletBalance = raw;
-      }
-    } catch {
-      // Ignore if Firestore Admin IAM is not configured yet
-    }
+  app.get('/api/auth/me', requirePhoneSession, (_req: Request, res: Response) => {
+    const user = (_req as Request & { sessionUser?: SessionPayload }).sessionUser!;
     res.json({
       ok: true,
       user: {
         uid: user.uid,
         phone: user.phone,
         role: user.role,
-        walletBalance,
+        walletBalance: 0,
       },
     });
   });
@@ -882,136 +877,35 @@ async function bootstrap(): Promise<void> {
     res.json({ ok: true });
   });
 
-  function wrapAdminDocRef(
-    ref: ReturnType<typeof adminDb.doc>
-  ): ReceiptDocRef {
-    return {
-      id: ref.id,
-      path: ref.path,
-      collection(name: string) {
-        const sub = ref.collection(name);
-        return {
-          doc(id: string) {
-            return wrapAdminDocRef(sub.doc(id));
-          },
-          limit(n: number): ReceiptQuery {
-            return {
-              limit(nextN: number) {
-                return wrapAdminQuery(sub.limit(nextN));
-              },
-              _raw: sub.limit(n),
-            } as ReceiptQuery & { _raw: ReturnType<typeof sub.limit> };
-          },
-        };
-      },
-      _raw: ref,
-    } as ReceiptDocRef & { _raw: ReturnType<typeof adminDb.doc> };
-  }
-
-  function wrapAdminQuery(
-    q: ReturnType<ReturnType<typeof adminDb.collection>['limit']>
-  ): ReceiptQuery {
-    return {
-      limit(n: number) {
-        return wrapAdminQuery(q.limit(n));
-      },
-      _raw: q,
-    } as ReceiptQuery & { _raw: ReturnType<ReturnType<typeof adminDb.collection>['limit']> };
-  }
-
-  function unwrapDocRef(ref: ReceiptDocRef): ReturnType<typeof adminDb.doc> {
-    return (ref as ReceiptDocRef & { _raw: ReturnType<typeof adminDb.doc> })._raw;
-  }
-
-  const adminDbAdapter: ReceiptDbAdapter = {
-    doc(docPath: string) {
-      return wrapAdminDocRef(adminDb.doc(docPath));
-    },
-    async getDoc(docPath: string) {
-      const snap = await adminDb.doc(docPath).get();
-      return {
-        exists: snap.exists,
-        id: snap.id,
-        data: () => snap.data() as Record<string, unknown> | undefined,
-      };
-    },
-    async queryCollection(collectionPath, whereField, whereValue, limitCount) {
-      const snap = await adminDb
-        .collection(collectionPath)
-        .where(whereField, '==', whereValue)
-        .limit(limitCount)
-        .get();
-      return snap.docs.map((d) => ({
-        exists: d.exists,
-        id: d.id,
-        data: () => d.data() as Record<string, unknown> | undefined,
-      }));
-    },
-    async listSubcollection(parentDocPath, subcollection, limitCount) {
-      const snap = await adminDb.doc(parentDocPath).collection(subcollection).limit(limitCount).get();
-      return snap.docs.map((d) => ({
-        exists: d.exists,
-        id: d.id,
-        data: () => d.data() as Record<string, unknown> | undefined,
-      }));
-    },
-    runTransaction<T>(fn: (tx: ReceiptTx) => Promise<T>): Promise<T> {
-      return adminDb.runTransaction(async (adminTx) => {
-        const wrappedTx: ReceiptTx = {
-          async get(ref: ReceiptDocRef) {
-            const snap = await adminTx.get(unwrapDocRef(ref));
-            return {
-              exists: snap.exists,
-              id: snap.id,
-              data: () => snap.data() as Record<string, unknown> | undefined,
-            };
-          },
-          async getQuery(query: ReceiptQuery) {
-            const rawQuery = (
-              query as ReceiptQuery & {
-                _raw: ReturnType<ReturnType<typeof adminDb.collection>['limit']>;
-              }
-            )._raw;
-            const snap = await adminTx.get(rawQuery);
-            return {
-              docs: snap.docs.map((d) => ({
-                exists: d.exists,
-                id: d.id,
-                data: () => d.data() as Record<string, unknown> | undefined,
-              })),
-            };
-          },
-          set(ref: ReceiptDocRef, data: Record<string, unknown>) {
-            adminTx.set(unwrapDocRef(ref), data);
-          },
-          update(ref: ReceiptDocRef, data: Record<string, unknown>) {
-            adminTx.update(unwrapDocRef(ref), data);
-          },
-        };
-        return fn(wrappedTx);
-      });
-    },
-    now() {
-      return AdminTimestamp.now();
-    },
-    toIsoString(value: unknown) {
-      if (value instanceof AdminTimestamp) return value.toDate().toISOString();
-      if (
-        value &&
-        typeof value === 'object' &&
-        'toDate' in value &&
-        typeof (value as { toDate?: unknown }).toDate === 'function'
-      ) {
-        return (value as { toDate: () => Date }).toDate().toISOString();
-      }
-      if (typeof value === 'string') return value;
-      return new Date().toISOString();
-    },
+  const getDbForCaller = (caller: AuthenticatedCaller) => {
+    if (
+      caller.authType !== 'firebase' ||
+      !caller.idToken ||
+      !firebaseProjectId ||
+      !firebaseWebApiKey
+    ) {
+      return null;
+    }
+    return createCallerFirestoreRestAdapter({
+      idToken: caller.idToken,
+      projectId: firebaseProjectId,
+      databaseId: firestoreDatabaseId,
+      apiKey: firebaseWebApiKey,
+    });
   };
 
   app.use(
     createReceiptRouter({
-      db: adminDbAdapter,
+      getDbForCaller,
+      resolveCaller: resolveAuthenticatedCaller,
+      bootstrappedAdminEmail: BOOTSTRAPPED_ADMIN_EMAIL,
+      maxDistinctItems: 7,
+    })
+  );
+
+  app.use(
+    createAdminActionsRouter({
+      getDbForCaller,
       resolveCaller: resolveAuthenticatedCaller,
       bootstrappedAdminEmail: BOOTSTRAPPED_ADMIN_EMAIL,
     })

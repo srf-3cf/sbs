@@ -58,6 +58,13 @@
           "type": "boolean",
           "description": "Whether the item is active for public scanning."
         },
+        "lastReceiptId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Latest atomic checkout receipt ID bound to stock decrement."
+        },
         "createdBy": {
           "type": "string",
           "minLength": 1,
@@ -136,6 +143,13 @@
           "minLength": 4,
           "maxLength": 64,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "receiptNumber": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9\\-]+$",
+          "description": "Human-readable store receipt number (e.g., SP-051007-48219)."
         },
         "requestId": {
           "type": "string",
@@ -422,7 +436,7 @@
   "firestore": {
     "/products/{barcode}": {
       "schema": { "$ref": "#/entities/Product" },
-      "description": "Central barcode-indexed store product catalog. Active items readable by shoppers; writes restricted to verified staff/admin."
+      "description": "Central barcode-indexed store product catalog. Active items readable by shoppers; product creation, deletion, and price edits restricted to admin; staff may adjust stock only."
     },
     "/promoCodes/{code}": {
       "schema": { "$ref": "#/entities/PromoCode" },
@@ -430,11 +444,11 @@
     },
     "/receipts/{receiptId}": {
       "schema": { "$ref": "#/entities/Receipt" },
-      "description": "Digital receipt ledger documents created transactionally on the server; client create denied, reads scoped strictly to owner or admin."
+      "description": "Digital receipt ledger documents created atomically with stock decrements via verified caller commits and refunded only by verified admins; deletion denied, reads scoped to owner or admin."
     },
     "/receipts/{receiptId}/items/{itemId}": {
       "schema": { "$ref": "#/entities/ReceiptItem" },
-      "description": "Immutable receipt line items created on the server alongside the receipt; client create denied, reads gated by parent receipt ownership."
+      "description": "Immutable receipt line items created atomically alongside the parent receipt with catalog price enforcement; update/delete denied, reads gated by parent receipt ownership."
     },
     "/admins/{uid}": {
       "schema": { "$ref": "#/entities/RoleEntry" },
@@ -446,11 +460,11 @@
     },
     "/users/{userId}/private/{docId}": {
       "schema": { "$ref": "#/entities/UserPrivateInfo" },
-      "description": "Isolated PII and server-only walletBalance (clients can read and initialize with 0, never modify); restricted strictly to owner or admin."
+      "description": "Isolated PII and immutable client walletBalance (clients can read and initialize with 0, never modify); restricted strictly to owner or admin."
     },
     "/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },
-      "description": "Append-only audit trail for staff and admin mutations."
+      "description": "Append-only audit trail created by verified staff/admins during audited actions (updates and deletes strictly denied)."
     },
     "/storeSettings/{settingId}": {
       "schema": { "$ref": "#/entities/StoreSettings" },

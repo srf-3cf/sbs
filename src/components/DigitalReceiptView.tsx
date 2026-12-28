@@ -16,6 +16,7 @@ import {
   downloadReceiptAsPng,
   formatDateTimeFa,
   formatNumberFa,
+  formatReceiptNumber,
   formatToman,
 } from '../utils/format';
 import BarcodeSvg from './BarcodeSvg';
@@ -32,9 +33,11 @@ export default function DigitalReceiptView({
   onBack,
 }: DigitalReceiptViewProps) {
   const [copied, setCopied] = useState(false);
+  const displayReceiptNumber = formatReceiptNumber(receipt);
 
   const qrPayload = JSON.stringify({
     store: receipt.storeName,
+    number: displayReceiptNumber,
     id: receipt.id,
     ref: receipt.trackingCode,
     total: receipt.total,
@@ -70,7 +73,7 @@ export default function DigitalReceiptView({
     if (navigator.share) {
       try {
         await navigator.share({
-          title: `رسید خرید ${receipt.id}`,
+          title: `رسید خرید ${displayReceiptNumber}`,
           text,
         });
         return;
@@ -146,7 +149,7 @@ export default function DigitalReceiptView({
             <div>
               <p className="text-[#5B645E]">شماره رسید</p>
               <p className="font-mono font-semibold text-[#14211C] mt-0.5 text-sm" dir="ltr" style={{ textAlign: 'right' }}>
-                {receipt.id}
+                {displayReceiptNumber}
               </p>
             </div>
             <div className="text-left">

@@ -381,7 +381,15 @@ export default function AuthGate({ storeName }: AuthGateProps) {
             )}
 
             {!showAdminGoogle && !pendingPhone && (
-              <div className="pt-4 border-t border-[#EFEAE0] text-center">
+              <div className="pt-4 border-t border-[#EFEAE0] space-y-3 text-center">
+                <button
+                  type="button"
+                  onClick={() => void signInWithGoogle()}
+                  className="w-full min-h-[46px] rounded-2xl bg-[#FAF7F2] hover:bg-[#F2ECE1] border border-[#E6DFD3] text-[#14211C] text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                >
+                  <LogIn className="w-4 h-4 text-[#0B5D47]" />
+                  <span>ورود با حساب گوگل (پیشنهادی برای ثبت رسید)</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => {

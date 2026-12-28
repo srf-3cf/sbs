@@ -1,4 +1,6 @@
-export type AppTab = 'scanner' | 'cart' | 'catalog' | 'receipts' | 'admin';
+export type CustomerTab = 'scanner' | 'cart' | 'catalog' | 'receipts';
+export type AppTab = CustomerTab;
+export type AdminSubTab = 'products' | 'aiStudio' | 'promos' | 'orders' | 'roles' | 'audit';
 
 export type ScanMode = 'express' | 'verify';
 
@@ -52,6 +54,7 @@ export interface DiscountCode {
 
 export interface Receipt {
   id: string;
+  receiptNumber?: string;
   requestId?: string;
   ownerId?: string;
   ownerEmail?: string;

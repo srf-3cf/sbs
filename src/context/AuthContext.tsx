@@ -48,6 +48,7 @@ interface AuthContextValue {
   phoneSessionToken: string | null;
   isAuthenticated: boolean;
   authReady: boolean;
+  roleLoading: boolean;
   role: UserRole;
   isAdmin: boolean;
   isStaff: boolean;
@@ -95,6 +96,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // Bearer token held strictly in JS/React memory (never stored in localStorage/sessionStorage)
   const [phoneSessionToken, setPhoneSessionToken] = useState<string | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [roleLoading, setRoleLoading] = useState(false);
   const [role, setRole] = useState<UserRole>('customer');
   const [walletBalance, setWalletBalance] = useState<number>(INITIAL_WALLET_BALANCE);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -250,6 +252,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setUser(nextUser);
       setAuthError(null);
       if (nextUser) {
+        setRoleLoading(true);
         // Clear any separate phone-OTP session when Firebase Google account signs in
         setPhoneUser(null);
         setPhoneSessionToken(null);
@@ -257,15 +260,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setPreviewOtpCode(null);
         setOtpMode(null);
 
-        const resolved = await resolveRole(nextUser);
-        setRole(resolved);
-        await syncPrivateProfile(nextUser);
+        try {
+          const resolved = await resolveRole(nextUser);
+          setRole(resolved);
+          await syncPrivateProfile(nextUser);
+        } finally {
+          setRoleLoading(false);
+        }
       } else {
         pendingProfileSyncUserRef.current = null;
         if (profileRetryTimerRef.current !== null) {
           window.clearTimeout(profileRetryTimerRef.current);
           profileRetryTimerRef.current = null;
         }
+        setRoleLoading(false);
         setRole('customer');
         setWalletBalance(INITIAL_WALLET_BALANCE);
       }
@@ -452,6 +460,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         phoneSessionToken,
         isAuthenticated,
         authReady,
+        roleLoading,
         role: isBootstrappedAdmin ? 'admin' : role,
         isAdmin,
         isStaff,

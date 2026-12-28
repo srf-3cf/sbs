@@ -3,19 +3,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ScanBarcode,
   ShoppingCart,
   LayoutGrid,
   ReceiptText,
   ShieldCheck,
-  LogOut,
   Loader2,
 } from 'lucide-react';
 import type {
-  AppTab,
   CartItem,
+  CustomerTab,
   DiscountCode,
   ItemVerifyResult,
   ManagerBasketShowcase,
@@ -37,6 +36,7 @@ import {
 } from './utils/format';
 import { useAuth } from './context/AuthContext';
 import {
+  bulkImportProductsToCloud,
   fetchActiveProducts,
   fetchReceiptItems,
   fetchReceiptsForUser,
@@ -52,12 +52,21 @@ import UnknownBarcodeModal from './components/UnknownBarcodeModal';
 import ItemVerificationModal from './components/ItemVerificationModal';
 import CatalogPanel from './components/CatalogPanel';
 import ReceiptsHistoryPanel from './components/ReceiptsHistoryPanel';
-import AdminPanel from './components/AdminPanel';
 import CuratedBasketsSection from './components/CuratedBasketsSection';
 import AuthModal from './components/AuthModal';
 import AuthGate from './components/AuthGate';
 import { fetchAiStoreVisuals, generateAiProductImage } from './services/aiStudio';
 import { STORE_HERO_IMAGE } from './utils/storeVisuals';
+import {
+  NAVIGATE_EVENT,
+  customerTabToPath,
+  isAdminPath,
+  navigateToPath,
+  normalizePathname,
+  parseCustomerTabFromPath,
+} from './utils/appRoutes';
+
+const LazyAdminPortal = lazy(() => import('./components/AdminPortal'));
 
 const STORAGE_KEYS = {
   customProducts: 'scanpay_custom_products_v1',
@@ -76,8 +85,45 @@ function readJson<T>(key: string, fallback: T): T {
 }
 
 export default function App() {
+  const [pathname, setPathname] = useState<string>(() =>
+    typeof window !== 'undefined' ? normalizePathname(window.location.pathname) : '/'
+  );
+
+  useEffect(() => {
+    const syncPath = () => {
+      setPathname(normalizePathname(window.location.pathname));
+    };
+    window.addEventListener('popstate', syncPath);
+    window.addEventListener(NAVIGATE_EVENT, syncPath);
+    return () => {
+      window.removeEventListener('popstate', syncPath);
+      window.removeEventListener(NAVIGATE_EVENT, syncPath);
+    };
+  }, []);
+
+  // Isolate /admin* into its own route & lazy-loaded chunk
+  if (isAdminPath(pathname)) {
+    return (
+      <Suspense
+        fallback={
+          <div className="min-h-screen bg-[#EEF2F0] flex flex-col items-center justify-center gap-3 text-[#5B645E]">
+            <Loader2 className="w-7 h-7 animate-spin text-[#0B5D47]" />
+            <p className="text-sm font-medium">در حال بارگذاری مسیر مدیریت...</p>
+          </div>
+        }
+      >
+        <LazyAdminPortal pathname={pathname} />
+      </Suspense>
+    );
+  }
+
+  return <CustomerStorefront pathname={pathname} />;
+}
+
+function CustomerStorefront({ pathname }: { pathname: string }) {
   const {
     user,
+    phoneUser,
     phoneSessionToken,
     isAuthenticated,
     authReady,
@@ -85,11 +131,11 @@ export default function App() {
     isAdmin,
     displayIdentity,
     walletBalance,
-    signOutUser,
+    signInWithGoogle,
     syncLocalWalletBalance,
   } = useAuth();
 
-  const [activeTab, setActiveTab] = useState<AppTab>('scanner');
+  const activeTab: CustomerTab = parseCustomerTabFromPath(pathname);
 
   const [cloudProducts, setCloudProducts] = useState<Product[]>([]);
   const [customProducts, setCustomProducts] = useState<Product[]>(() =>
@@ -122,7 +168,10 @@ export default function App() {
   const [activeReceipt, setActiveReceipt] = useState<Receipt | null>(null);
   const [viewingHistoryReceipt, setViewingHistoryReceipt] = useState<Receipt | null>(null);
   const [unknownBarcode, setUnknownBarcode] = useState<string | null>(null);
-  const [pendingVerification, setPendingVerification] = useState<Product | null>(null);
+  const [pendingVerification, setPendingVerification] = useState<{
+    product: Product;
+    strictPhotoRequired: boolean;
+  } | null>(null);
   const [curatedBaskets, setCuratedBaskets] = useState<ManagerBasketShowcase[]>([]);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [lastRecognizedItem, setLastRecognizedItem] = useState<{
@@ -174,11 +223,10 @@ export default function App() {
     }
   }, [authReady, isAuthenticated, refreshCloudCatalog]);
 
-  // Reset transient workspace state when user signs out or loses staff access
+  // Reset transient workspace state when user signs out
   useEffect(() => {
     if (!authReady) return;
     if (!isAuthenticated) {
-      setActiveTab('scanner');
       setActiveReceipt(null);
       setViewingHistoryReceipt(null);
       setShowPayment(false);
@@ -189,14 +237,13 @@ export default function App() {
       setCart([]);
       setAppliedDiscount(null);
       setCloudReceipts([]);
-      return;
+      if (pathname !== '/') {
+        navigateToPath('/', true);
+      }
     }
-    if (!isStaff && activeTab === 'admin') {
-      setActiveTab('scanner');
-    }
-  }, [authReady, isAuthenticated, isStaff, activeTab]);
+  }, [authReady, isAuthenticated, pathname]);
 
-  // Load signed-in buyer's own receipts (Firestore for Google users, Bearer /api/receipts for Phone OTP users)
+  // Load signed-in buyer's own receipts
   const refreshUserReceipts = useCallback(async () => {
     if (!authReady || !isAuthenticated) {
       setCloudReceipts([]);
@@ -224,7 +271,7 @@ export default function App() {
           }
         }
       } catch {
-        // Fallback to local cache
+        // Fallback to empty
       }
     }
     setCloudReceipts([]);
@@ -234,7 +281,6 @@ export default function App() {
     void refreshUserReceipts();
   }, [refreshUserReceipts]);
 
-  // Persist local session caches
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEYS.customProducts, JSON.stringify(customProducts));
@@ -259,7 +305,6 @@ export default function App() {
     } catch { /* ignore */ }
   }, [scanMode]);
 
-  // Combine cloud catalog (source of truth) with local fallback if cloud not yet seeded
   const allProducts = useMemo(() => {
     if (cloudProducts.length > 0) {
       const cloudMap = new Map(cloudProducts.map((p) => [p.barcode, p]));
@@ -269,7 +314,6 @@ export default function App() {
     return [...customProducts, ...DEFAULT_PRODUCTS];
   }, [cloudProducts, customProducts]);
 
-  // Receipts sorted newest-first directly from Firestore
   const allReceipts = useMemo(
     () => [...cloudReceipts].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)),
     [cloudReceipts]
@@ -364,7 +408,6 @@ export default function App() {
     return null;
   }, [phoneSessionToken, user]);
 
-  // Direct 1-tap item selection from Catalog, Quick Suggestions, or Curated Baskets — zero scan interruption
   const handleQuickSelectProduct = useCallback(
     (barcode: string) => {
       const product = allProducts.find((p) => p.barcode === barcode);
@@ -392,9 +435,22 @@ export default function App() {
     [addProductToCart, allProducts, soundEnabled]
   );
 
+  // Quick Suggestions MUST scan the product's photo via camera before adding to the cart/checkout section
+  const handleQuickSuggestionSelect = useCallback(
+    (barcode: string) => {
+      const product = allProducts.find((p) => p.barcode === barcode);
+      if (!product) {
+        if (soundEnabled) playScanBeep(false);
+        showTempNotice('اطلاعات این کالا در کاتالوگ پیدا نشد.');
+        return;
+      }
+      setPendingVerification({ product, strictPhotoRequired: true });
+    },
+    [allProducts, soundEnabled]
+  );
+
   const handleBarcodeDetected = useCallback(
     (barcode: string) => {
-      // Do not queue another scan while camera verification modal is open
       if (pendingVerification) return;
 
       const product = allProducts.find((p) => p.barcode === barcode);
@@ -407,7 +463,6 @@ export default function App() {
         setLastRecognizedItem({ product, timestamp: now });
 
         if (scanMode === 'express') {
-          // Express Mode: Instant product recognition + direct cart addition without blocking modal
           addProductToCart(product);
           setLastScanFeedback({
             barcode: product.barcode,
@@ -419,8 +474,7 @@ export default function App() {
           return;
         }
 
-        // Camera Anti-Fraud Mode: open auto-capturing 2-step verification modal
-        setPendingVerification(product);
+        setPendingVerification({ product, strictPhotoRequired: false });
       } else {
         if (soundEnabled) playScanBeep(false);
         setLastScanFeedback({
@@ -444,13 +498,16 @@ export default function App() {
       if (typeof navigator !== 'undefined' && navigator.vibrate) {
         navigator.vibrate([45, 35, 65]);
       }
+      const now = Date.now();
+      setLastRecognizedItem({ product, timestamp: now });
       setLastScanFeedback({
         barcode: product.barcode,
         name: `تأیید و افزوده شد (${result.detectedObject})`,
         price: product.price,
         found: true,
-        timestamp: Date.now(),
+        timestamp: now,
       });
+      showTempNotice(`«${product.name}» پس از اسکن عکس به قسمت پرداختی (سبد خرید) اضافه شد.`);
     },
     [addProductToCart, soundEnabled]
   );
@@ -475,7 +532,6 @@ export default function App() {
   );
 
   const handleSaveUnknownAndAdd = async (product: Product) => {
-    // If signed in as staff/admin, persist directly into Firestore database
     if (isStaff && user?.emailVerified) {
       try {
         await saveProductToCloud(
@@ -533,7 +589,7 @@ export default function App() {
   };
 
   const handleConfirmPayment = async (paymentMethod: PaymentMethod): Promise<void> => {
-    const authToken = phoneSessionToken || (user ? await user.getIdToken() : null);
+    const authToken = user ? await user.getIdToken() : phoneSessionToken;
     if (!authToken) {
       throw new Error('نشست کاربری معتبر نیست. لطفاً دوباره وارد حساب کاربری خود شوید.');
     }
@@ -626,10 +682,10 @@ export default function App() {
     setViewingHistoryReceipt(receipt);
   };
 
-  const handleTabChange = (tab: AppTab) => {
-    setActiveTab(tab);
+  const handleTabChange = (tab: CustomerTab) => {
     setActiveReceipt(null);
     setViewingHistoryReceipt(null);
+    navigateToPath(customerTabToPath(tab));
   };
 
   const sampleProducts = useMemo(() => allProducts.slice(0, 6), [allProducts]);
@@ -644,7 +700,7 @@ export default function App() {
     );
   }
 
-  // Gate 2: Mandatory phone OTP sign-in before scanning, purchasing, or showing any role panels
+  // Gate 2: Mandatory sign-in before scanning, purchasing, or showing any role panels
   if (!isAuthenticated) {
     return <AuthGate storeName={storeSettings.storeName} />;
   }
@@ -654,7 +710,6 @@ export default function App() {
       {/* Clean 3-Zone Top Bar */}
       <header className="no-print sticky top-0 z-30 bg-[#FAF7F2]/88 backdrop-blur-lg border-b border-[#E6DFD3]">
         <div className="max-w-7xl mx-auto h-14 sm:h-16 px-4 sm:px-6 flex items-center justify-between gap-8">
-          {/* Zone 1: Single-line Brand Wordmark */}
           <button
             type="button"
             onClick={() => handleTabChange('scanner')}
@@ -663,7 +718,6 @@ export default function App() {
             اسکن‌پی
           </button>
 
-          {/* Zone 2: Clean Desktop Navigation Links */}
           <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-[#5B645E]">
             <button
               type="button"
@@ -712,19 +766,14 @@ export default function App() {
             {isStaff && (
               <button
                 type="button"
-                onClick={() => handleTabChange('admin')}
-                className={`py-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer border-b-2 ${
-                  activeTab === 'admin' && !activeReceipt
-                    ? 'text-[#0B5D47] border-[#0B5D47] font-semibold'
-                    : 'border-transparent hover:text-[#14211C]'
-                }`}
+                onClick={() => navigateToPath('/admin')}
+                className="py-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer border-b-2 border-transparent hover:text-[#14211C]"
               >
                 {isAdmin ? 'مدیریت فروشگاه' : 'پنل فروشنده'}
               </button>
             )}
           </nav>
 
-          {/* Zone 3: Single Primary Action */}
           <div className="shrink-0">
             <button
               type="button"
@@ -758,15 +807,11 @@ export default function App() {
           <div className="animate-fade-up">
             <DigitalReceiptView
               receipt={activeReceipt}
-              onNewPurchase={() => {
-                setActiveReceipt(null);
-                setActiveTab('scanner');
-              }}
+              onNewPurchase={() => handleTabChange('scanner')}
             />
           </div>
         ) : activeTab === 'scanner' ? (
           <div className="space-y-5 animate-fade-up">
-            {/* Compact Storefront Campaign Strip */}
             <div className="relative rounded-3xl overflow-hidden bg-[#0E221B] min-h-[126px] sm:min-h-[144px] flex items-center px-5 sm:px-8 py-5 store-card border-0">
               <img
                 src={STORE_HERO_IMAGE}
@@ -805,6 +850,7 @@ export default function App() {
                 <ScannerPanel
                   onBarcodeDetected={handleBarcodeDetected}
                   onQuickSelectProduct={handleQuickSelectProduct}
+                  onSelectQuickSuggestion={handleQuickSuggestionSelect}
                   scanMode={scanMode}
                   onScanModeChange={setScanMode}
                   soundEnabled={soundEnabled}
@@ -812,7 +858,9 @@ export default function App() {
                   sampleProducts={sampleProducts}
                   lastScanFeedback={lastScanFeedback}
                   lastRecognizedItem={lastRecognizedItem}
-                  onRequestVisualVerify={(prod) => setPendingVerification(prod)}
+                  onRequestVisualVerify={(prod) =>
+                    setPendingVerification({ product: prod, strictPhotoRequired: false })
+                  }
                   isPaused={Boolean(pendingVerification)}
                 />
               </div>
@@ -856,10 +904,18 @@ export default function App() {
         ) : activeTab === 'catalog' ? (
           <CatalogPanel
             products={allProducts}
-            canManage={isStaff}
+            canManage={isAdmin}
             onAddToCart={handleQuickSelectProduct}
+            onBulkAddProducts={async (items) => {
+              const res = await bulkImportProductsToCloud(items);
+              await refreshCloudCatalog();
+              showTempNotice(
+                `ورود گروهی اکسل انجام شد: ${formatNumberFa(res.createdCount)} کالای جدید و ${formatNumberFa(res.updatedCount)} بروزرسانی.`
+              );
+              return res;
+            }}
             onAddProduct={async (prod, autoAiImage) => {
-              if (isStaff && user?.emailVerified) {
+              if (isAdmin && user?.emailVerified) {
                 try {
                   await saveProductToCloud(
                     {
@@ -908,31 +964,6 @@ export default function App() {
               setCustomProducts((prev) => prev.filter((p) => p.barcode !== barcode))
             }
           />
-        ) : activeTab === 'admin' && isStaff ? (
-          <div className="space-y-4">
-            <div className="flex items-center justify-end">
-              <button
-                type="button"
-                onClick={() => void signOutUser()}
-                className="min-h-[38px] px-3.5 rounded-xl bg-white border border-[#E6DFD3] hover:border-[#B91C1C] text-xs font-semibold text-[#5B645E] hover:text-[#B91C1C] flex items-center gap-1.5 cursor-pointer transition-colors"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span>خروج از حساب ({displayIdentity})</span>
-              </button>
-            </div>
-            <AdminPanel
-              storeSettings={storeSettings}
-              curatedBaskets={curatedBaskets}
-              onBasketsUpdated={setCuratedBaskets}
-              onSettingsUpdated={(s) => {
-                setStoreSettings(s);
-              }}
-              onCatalogChanged={() => void refreshCloudCatalog()}
-              onInspectReceipt={(r) => {
-                setActiveReceipt(r);
-              }}
-            />
-          </div>
         ) : viewingHistoryReceipt ? (
           <DigitalReceiptView
             receipt={viewingHistoryReceipt}
@@ -954,15 +985,14 @@ export default function App() {
       >
         <div className={`grid ${isStaff ? 'grid-cols-5' : 'grid-cols-4'} h-16 items-center`}>
           {[
-            { id: 'scanner' as AppTab, label: 'اسکنر', Icon: ScanBarcode },
+            { id: 'scanner' as CustomerTab, label: 'اسکنر', Icon: ScanBarcode },
             {
-              id: 'cart' as AppTab,
+              id: 'cart' as CustomerTab,
               label: totalCount > 0 ? `سبد (${formatNumberFa(totalCount)})` : 'سبد',
               Icon: ShoppingCart,
             },
-            { id: 'catalog' as AppTab, label: 'کاتالوگ', Icon: LayoutGrid },
-            { id: 'receipts' as AppTab, label: 'رسیدها', Icon: ReceiptText },
-            ...(isStaff ? [{ id: 'admin' as AppTab, label: 'مدیریت', Icon: ShieldCheck }] : []),
+            { id: 'catalog' as CustomerTab, label: 'کاتالوگ', Icon: LayoutGrid },
+            { id: 'receipts' as CustomerTab, label: 'رسیدها', Icon: ReceiptText },
           ].map(({ id, label, Icon }) => {
             const active = activeTab === id && !activeReceipt;
             return (
@@ -979,6 +1009,16 @@ export default function App() {
               </button>
             );
           })}
+          {isStaff && (
+            <button
+              type="button"
+              onClick={() => navigateToPath('/admin')}
+              className="min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer text-[#5B645E]"
+            >
+              <ShieldCheck className="w-5 h-5" strokeWidth={1.75} />
+              <span className="text-[11px] font-medium whitespace-nowrap">مدیریت</span>
+            </button>
+          )}
         </div>
       </nav>
 
@@ -988,6 +1028,8 @@ export default function App() {
           total={finalTotal}
           itemCount={totalCount}
           walletBalance={walletBalance}
+          requiresGoogleAuth={Boolean(phoneUser && !user)}
+          onSignInWithGoogle={signInWithGoogle}
           onClose={() => setShowPayment(false)}
           onConfirmPayment={handleConfirmPayment}
         />
@@ -1005,21 +1047,26 @@ export default function App() {
       {/* Step 2 Anti-Fraud Object Detection Verification Modal */}
       {pendingVerification && (
         <ItemVerificationModal
-          product={pendingVerification}
+          product={pendingVerification.product}
+          requirePhotoScan={pendingVerification.strictPhotoRequired}
           getAuthToken={getVerifyAuthToken}
           onVerified={handleItemVerified}
           onRejected={handleItemRejected}
-          onQuickApprove={(prod) => {
-            addProductToCart(prod);
-            if (soundEnabled) playScanBeep(true);
-            setLastScanFeedback({
-              barcode: prod.barcode,
-              name: `${prod.name} (تأیید سریع کاتالوگ)`,
-              price: prod.price,
-              found: true,
-              timestamp: Date.now(),
-            });
-          }}
+          onQuickApprove={
+            pendingVerification.strictPhotoRequired
+              ? undefined
+              : (prod) => {
+                  addProductToCart(prod);
+                  if (soundEnabled) playScanBeep(true);
+                  setLastScanFeedback({
+                    barcode: prod.barcode,
+                    name: `${prod.name} (تأیید سریع کاتالوگ)`,
+                    price: prod.price,
+                    found: true,
+                    timestamp: Date.now(),
+                  });
+                }
+          }
           onCancel={() => setPendingVerification(null)}
         />
       )}

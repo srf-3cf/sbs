@@ -23,6 +23,7 @@ import CategoryThumb from './CategoryThumb';
 interface ScannerPanelProps {
   onBarcodeDetected: (barcode: string) => void;
   onQuickSelectProduct: (barcode: string) => void;
+  onSelectQuickSuggestion?: (barcode: string) => void;
   scanMode: ScanMode;
   onScanModeChange: (mode: ScanMode) => void;
   soundEnabled: boolean;
@@ -113,6 +114,7 @@ function mapVideoRectToContainer(
 export default function ScannerPanel({
   onBarcodeDetected,
   onQuickSelectProduct,
+  onSelectQuickSuggestion,
   scanMode,
   onScanModeChange,
   soundEnabled,
@@ -800,20 +802,20 @@ export default function ScannerPanel({
         </form>
       </div>
 
-      {/* Quick Demo Scan Showcase Strip (Direct 1-Tap Add — Zero Extra Scan) */}
+      {/* Quick Suggestions Strip (Mandatory Photo Scan Before Adding to Cart/Payment) */}
       <div className="store-card rounded-3xl p-4 sm:p-5">
         <div className="flex items-center justify-between gap-2 mb-3.5">
           <h3 className="text-sm sm:text-base font-bold text-[#14211C]">
             پیشنهادهای سریع برای افزودن به سبد
           </h3>
-          <span className="text-xs font-medium text-[#0B5D47]">افزودن فوری با یک لمس</span>
+          <span className="text-xs font-medium text-[#0B5D47]">اسکن عکس کالا برای افزودن</span>
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
           {sampleProducts.map((product) => (
             <button
               key={product.barcode}
               type="button"
-              onClick={() => onQuickSelectProduct(product.barcode)}
+              onClick={() => (onSelectQuickSuggestion ?? onQuickSelectProduct)(product.barcode)}
               className="group store-card-interactive min-h-[72px] text-right p-2.5 rounded-2xl bg-[#FAF7F2] border border-[#E6DFD3] hover:bg-white flex items-center gap-3 cursor-pointer"
             >
               <CategoryThumb
@@ -832,8 +834,11 @@ export default function ScannerPanel({
                   {product.brand} · <span className="font-bold text-[#0B5D47]">{formatToman(product.price)}</span>
                 </p>
               </div>
-              <span className="w-8 h-8 rounded-xl bg-white border border-[#E6DFD3] group-hover:bg-[#0B5D47] group-hover:border-[#0B5D47] group-hover:text-white text-[#2E3C36] flex items-center justify-center shrink-0 transition-colors">
-                <Plus className="w-4 h-4" />
+              <span
+                title="اسکن عکس کالا با دوربین"
+                className="w-8 h-8 rounded-xl bg-white border border-[#E6DFD3] group-hover:bg-[#0B5D47] group-hover:border-[#0B5D47] group-hover:text-white text-[#2E3C36] flex items-center justify-center shrink-0 transition-colors"
+              >
+                <Camera className="w-4 h-4" />
               </span>
             </button>
           ))}
